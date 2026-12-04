@@ -20,6 +20,13 @@ import { randomUUID } from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import admin from "firebase-admin";
 
+import {
+  obterBaseAtual,
+  validarTransferencia,
+  enviarParaBase2
+} from "./client-transfer";
+
+
 // Configuração de variáveis de ambiente
 dotenv.config();
 
@@ -2024,14 +2031,31 @@ app.delete('/cliente/:id', verifyJwtPessoa, async (req, res) => {
       return res.status(404).json({ error: 'Cliente não encontrado' });
     }
 
-    // Excluir o cliente
-    await prisma.pix_Cliente.delete({
-      where: {
-        id: clienteId,
-      },
-    });
+    
+// Impedir exclusão durante a transferência
+if (cliente.status === "TRANSFERINDO") {
+  return res.status(409).json({
+    error: "Cliente possui uma transferência em andamento."
+  });
+}
 
-    res.json({ message: 'Cliente excluído com sucesso' });
+const exclusao = await prisma.pix_Cliente.deleteMany({
+  where: {
+    id: clienteId,
+    status: cliente.status
+  }
+});
+
+if (exclusao.count !== 1) {
+  return res.status(409).json({
+    error: "Cadastro alterado durante a operação."
+  });
+}
+
+return res.json({
+  message: "Cliente excluído com sucesso"
+});
+
   } catch (error) {
     console.error('Erro ao excluir o cliente:', error);
     res.status(500).json({ error: 'Erro ao excluir o cliente' });
@@ -2172,48 +2196,111 @@ app.post("/funcionario", verifyJWT, async (req: any, res) => {
 });
 
 
-app.put('/alterar-cliente-adm-new/:id', async (req, res) => {
+
+app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) => {
   const { id } = req.params;
-  const { nome, mercadoPagoToken, pagbankToken, dataVencimento, pagbankEmail, ativo } = req.body;
+
+  const {
+    nome,
+    mercadoPagoToken,
+    pagbankToken,
+    dataVencimento,
+    pagbankEmail,
+    ativo
+  } = req.body;
 
   try {
-    // Atualiza o cliente no banco de dados
-    const updatedCliente = await prisma.pix_Cliente.update({
-      where: { id },
+    const cliente = await prisma.pix_Cliente.findFirst({
+      where: {
+        id,
+        pessoaId: req.userId
+      }
+    });
+
+    if (!cliente) {
+      return res.status(404).json({
+        error: "Cliente não encontrado."
+      });
+    }
+
+    if (
+      cliente.status === "ANALISE" ||
+      cliente.status === "TRANSFERINDO"
+    ) {
+      return res.status(409).json({
+        error: "Utilize a opção de aprovação para este cliente."
+      });
+    }
+
+    const resultado = await prisma.pix_Cliente.updateMany({
+      where: {
+        id,
+        pessoaId: req.userId,
+        status: cliente.status
+      },
       data: {
         nome,
         mercadoPagoToken,
-        pagbankToken, // Agora o pagbankToken também pode ser atualizado
+        pagbankToken,
         pagbankEmail,
         dataVencimento,
-        ativo,
-      },
+        ativo
+      }
     });
 
-    // Protege os campos mercadoPagoToken e pagbankToken
+    if (resultado.count !== 1) {
+      return res.status(409).json({
+        error: "Cadastro alterado durante a operação."
+      });
+    }
+
+    const updatedCliente = await prisma.pix_Cliente.findUnique({
+      where: { id }
+    });
+
+    if (!updatedCliente) {
+      return res.status(404).json({
+        error: "Cliente não encontrado."
+      });
+    }
+
     const protectedCliente = { ...updatedCliente };
 
-    // Oculta parcialmente o mercadoPagoToken
     if (protectedCliente.mercadoPagoToken) {
-      protectedCliente.mercadoPagoToken = protectedCliente.mercadoPagoToken.slice(-3).padStart(protectedCliente.mercadoPagoToken.length, '*');
+      protectedCliente.mercadoPagoToken =
+        protectedCliente.mercadoPagoToken
+          .slice(-3)
+          .padStart(
+            protectedCliente.mercadoPagoToken.length,
+            '*'
+          );
     }
 
-    // Oculta parcialmente o pagbankToken
     if (protectedCliente.pagbankToken) {
-      protectedCliente.pagbankToken = protectedCliente.pagbankToken.slice(-3).padStart(protectedCliente.pagbankToken.length, '*');
+      protectedCliente.pagbankToken =
+        protectedCliente.pagbankToken
+          .slice(-3)
+          .padStart(
+            protectedCliente.pagbankToken.length,
+            '*'
+          );
     }
 
-    // Protege o campo senha, caso exista
-    if (protectedCliente.senha) {
-      protectedCliente.senha = '***'; // Substitua por uma string de sua escolha
-    }
+    protectedCliente.senha = '***';
+    protectedCliente.resetPasswordToken = null;
+    protectedCliente.resetPasswordExpires = null;
 
-    res.json(protectedCliente);
-  } catch (error) {
-    console.error('Erro ao alterar o cliente:', error);
-    res.status(500).json({ "message": 'Erro ao alterar o cliente' });
+    return res.json(protectedCliente);
+
+  } catch {
+    console.error("Erro ao alterar cliente pelo ADM.");
+
+    return res.status(500).json({
+      error: "Erro ao alterar o cliente."
+    });
   }
 });
+
 
 
 
@@ -4250,7 +4337,11 @@ app.get("/clientes-analise", verifyJwtPessoa, async (req: any, res) => {
     const clientesComMaquinas = await prisma.pix_Cliente.findMany({
       where: {
         pessoaId: req.userId,
-        status: 'ANALISE'
+        
+status: {
+  in: ["ANALISE", "TRANSFERINDO"]
+}
+
       },
      select: {
   id: true,
@@ -4414,7 +4505,9 @@ app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
       console.log("retornando a lista de clientes e suas respectivas máquinas");
 
       // Modificando os campos mercadoPagoToken e pagbankToken
-      const clientesModificados = clientesComMaquinas.filter((d) => d.status !== 'ANALISE').map(cliente => ({
+      
+const clientesModificados = clientesComMaquinas.filter((d) => d.status !== 'ANALISE' && d.status !== 'TRANSFERINDO').map(cliente => ({
+
         ...cliente,
         mercadoPagoToken: cliente.mercadoPagoToken ? "***********" + cliente.mercadoPagoToken.slice(-3) : null,
         pagbankToken: cliente.pagbankToken ? "***********" + cliente.pagbankToken.slice(-3) : null, // Oculta o pagbankToken
@@ -4430,6 +4523,243 @@ app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
     return res.status(500).json({ "retorno": "ERRO" });
   }
 });
+
+
+
+app.post("/internal/client-transfer/receive", async (req, res) => {
+  try {
+    if (!validarTransferencia(req)) {
+      return res.status(403).json({
+        error: "Transferência não autorizada."
+      });
+    }
+
+    if (obterBaseAtual() !== "base2") {
+      return res.status(403).json({
+        error: "Servidor de destino inválido."
+      });
+    }
+
+    const { cliente } = req.body;
+
+    if (
+      !cliente ||
+      typeof cliente.id !== "string" ||
+      !cliente.id ||
+      typeof cliente.nome !== "string" ||
+      !cliente.nome ||
+      typeof cliente.email !== "string" ||
+      !cliente.email ||
+      typeof cliente.senha !== "string" ||
+      !/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(cliente.senha)
+    ) {
+      return res.status(400).json({
+        error: "Dados de transferência inválidos."
+      });
+    }
+
+    const dataInclusao = new Date(cliente.dataInclusao);
+
+    if (isNaN(dataInclusao.getTime())) {
+      return res.status(400).json({
+        error: "Data de cadastro inválida."
+      });
+    }
+
+    const administradores = await prisma.pix_Pessoa.findMany({
+      select: { id: true },
+      take: 2
+    });
+
+    if (administradores.length !== 1) {
+      return res.status(409).json({
+        error: "Administrador de destino não identificado."
+      });
+    }
+
+    const pessoaId = administradores[0].id;
+
+    const existente = await prisma.pix_Cliente.findUnique({
+      where: {
+        email: cliente.email
+      }
+    });
+
+    
+if (existente) {
+  const mesmoCadastro =
+    existente.id === cliente.id &&
+    existente.pessoaId === pessoaId &&
+    existente.senha === cliente.senha;
+
+  const transferenciaValida =
+    existente.status === "TRANSFERINDO" ||
+    (existente.status === null && existente.ativo === true);
+
+  if (mesmoCadastro && transferenciaValida) {
+    return res.status(200).json({
+      success: true,
+      clienteId: existente.id
+    });
+  }
+
+  return res.status(409).json({
+    error: "Já existe um cadastro com este e-mail na Base 2."
+  });
+}
+
+
+
+    const novoCliente = await prisma.pix_Cliente.create({
+      data: {
+        id: cliente.id,
+        nome: cliente.nome,
+        email: cliente.email,
+        senha: cliente.senha,
+        cpf: cliente.cpf ?? null,
+        telefone: cliente.telefone ?? null,
+        cep: cliente.cep ?? null,
+        endereco: cliente.endereco ?? null,
+        numero: cliente.numero ?? null,
+        bairro: cliente.bairro ?? null,
+        cidade: cliente.cidade ?? null,
+        uf: cliente.uf ?? null,
+        complemento: cliente.complemento ?? null,
+        referencia: cliente.referencia ?? null,
+        dataInclusao,
+        pessoaId,
+        ativo: false,
+        status: "TRANSFERINDO"
+      },
+      select: {
+        id: true
+      }
+    });
+
+    return res.status(200).json({
+      success: true,
+      clienteId: novoCliente.id
+    });
+
+  } catch {
+    console.error("Erro ao receber transferência de cliente.");
+
+    return res.status(500).json({
+      error: "Não foi possível receber o cadastro."
+    });
+  }
+});
+
+
+
+app.post("/internal/client-transfer/confirm", async (req, res) => {
+  try {
+    if (!validarTransferencia(req)) {
+      return res.status(403).json({
+        error: "Transferência não autorizada."
+      });
+    }
+
+    if (obterBaseAtual() !== "base2") {
+      return res.status(403).json({
+        error: "Servidor de destino inválido."
+      });
+    }
+
+    const { clienteId, email, dataVencimento } = req.body;
+
+    if (
+      typeof clienteId !== "string" ||
+      !clienteId ||
+      typeof email !== "string" ||
+      !email ||
+      typeof dataVencimento !== "string"
+    ) {
+      return res.status(400).json({
+        error: "Dados de confirmação inválidos."
+      });
+    }
+
+    const vencimento = moment(
+      dataVencimento,
+      "YYYY-MM-DD",
+      true
+    );
+
+    if (!vencimento.isValid() || vencimento.date() !== 15) {
+      return res.status(400).json({
+        error: "Data de vencimento inválida."
+      });
+    }
+
+    const cliente = await prisma.pix_Cliente.findUnique({
+      where: {
+        id: clienteId
+      }
+    });
+
+    if (!cliente || cliente.email !== email) {
+      return res.status(404).json({
+        error: "Cadastro de destino não encontrado."
+      });
+    }
+
+    // Permite repetir a confirmação sem duplicar o cadastro.
+    if (
+      cliente.status === null &&
+      cliente.ativo === true &&
+      cliente.dataVencimento &&
+      moment(cliente.dataVencimento).format("YYYY-MM-DD") ===
+        dataVencimento
+    ) {
+      return res.status(200).json({
+        success: true,
+        clienteId: cliente.id,
+        servidorId: "base2"
+      });
+    }
+
+    if (cliente.status !== "TRANSFERINDO") {
+      return res.status(409).json({
+        error: "Cadastro não está aguardando transferência."
+      });
+    }
+
+    const resultado = await prisma.pix_Cliente.updateMany({
+      where: {
+        id: clienteId,
+        email,
+        status: "TRANSFERINDO"
+      },
+      data: {
+        ativo: true,
+        status: null,
+        dataVencimento: vencimento.toDate()
+      }
+    });
+
+    if (resultado.count !== 1) {
+      return res.status(409).json({
+        error: "Cadastro alterado durante a confirmação."
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      clienteId,
+      servidorId: "base2"
+    });
+
+  } catch {
+    console.error("Erro ao confirmar transferência.");
+
+    return res.status(500).json({
+      error: "Não foi possível confirmar a transferência."
+    });
+  }
+});
+
+
 
 
 app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
@@ -4504,6 +4834,208 @@ app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
     });
   }
 });
+
+
+
+app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (obterBaseAtual() !== "base1") {
+      return res.status(403).json({
+        error: "Transferência permitida somente pela Base 1."
+      });
+    }
+
+    const { clienteId, dataVencimento } = req.body;
+
+    if (typeof clienteId !== "string" || !clienteId) {
+      return res.status(400).json({
+        error: "Cliente inválido."
+      });
+    }
+
+    const vencimento = moment(
+      dataVencimento,
+      "YYYY-MM-DD",
+      true
+    );
+
+    if (!vencimento.isValid() || vencimento.date() !== 15) {
+      return res.status(400).json({
+        error: "Data de vencimento inválida."
+      });
+    }
+
+    const cliente = await prisma.pix_Cliente.findFirst({
+      where: {
+        id: clienteId,
+        pessoaId: req.userId
+      },
+      include: {
+        _count: {
+          select: {
+            Maquina: true,
+            Pagamento: true,
+            Cobranca: true,
+            funcionario: true,
+            PagamentoCliente: true,
+            CobrancasExtras: true,
+            FcmToken: true
+          }
+        }
+      }
+    });
+
+    if (!cliente) {
+      return res.status(404).json({
+        error: "Cliente não encontrado. Atualize a lista."
+      });
+    }
+
+    if (
+      cliente.status !== "ANALISE" &&
+      cliente.status !== "TRANSFERINDO"
+    ) {
+      return res.status(409).json({
+        error: "Somente novos cadastros podem ser transferidos."
+      });
+    }
+
+    const possuiVinculos = Object.values(cliente._count)
+      .some((quantidade) => quantidade > 0);
+
+    if (
+      possuiVinculos ||
+      cliente.ultimoAcesso ||
+      cliente.mercadoPagoToken ||
+      cliente.pagbankToken ||
+      cliente.pagbankEmail
+    ) {
+      return res.status(409).json({
+        error: "Cliente possui histórico ou vínculos e não pode ser transferido automaticamente."
+      });
+    }
+
+    let vencimentoFinal = vencimento.format("YYYY-MM-DD");
+
+    if (cliente.status === "ANALISE") {
+      const bloqueio = await prisma.pix_Cliente.updateMany({
+        where: {
+          id: cliente.id,
+          pessoaId: req.userId,
+          status: "ANALISE"
+        },
+        data: {
+          ativo: false,
+          status: "TRANSFERINDO",
+          dataVencimento: vencimento.toDate()
+        }
+      });
+
+      if (bloqueio.count !== 1) {
+        return res.status(409).json({
+          error: "Cadastro alterado. Atualize a lista."
+        });
+      }
+
+    } else {
+      if (!cliente.dataVencimento) {
+        return res.status(409).json({
+          error: "Transferência sem vencimento registrado."
+        });
+      }
+
+      vencimentoFinal = moment(
+        cliente.dataVencimento
+      ).format("YYYY-MM-DD");
+    }
+
+    const dadosCliente = {
+      id: cliente.id,
+      nome: cliente.nome,
+      email: cliente.email,
+      senha: cliente.senha,
+      cpf: cliente.cpf,
+      telefone: cliente.telefone,
+      cep: cliente.cep,
+      endereco: cliente.endereco,
+      numero: cliente.numero,
+      bairro: cliente.bairro,
+      cidade: cliente.cidade,
+      uf: cliente.uf,
+      complemento: cliente.complemento,
+      referencia: cliente.referencia,
+      dataInclusao: cliente.dataInclusao
+    };
+
+    const recebimento = await enviarParaBase2(
+      "/internal/client-transfer/receive",
+      {
+        cliente: dadosCliente
+      }
+    );
+
+    if (
+      recebimento?.success !== true ||
+      recebimento?.clienteId !== cliente.id
+    ) {
+      throw new Error("Recebimento não confirmado.");
+    }
+
+    const confirmacao = await enviarParaBase2(
+      "/internal/client-transfer/confirm",
+      {
+        clienteId: cliente.id,
+        email: cliente.email,
+        dataVencimento: vencimentoFinal
+      }
+    );
+
+    if (
+      confirmacao?.success !== true ||
+      confirmacao?.clienteId !== cliente.id ||
+      confirmacao?.servidorId !== "base2"
+    ) {
+      throw new Error("Ativação não confirmada.");
+    }
+
+    const exclusao = await prisma.pix_Cliente.deleteMany({
+      where: {
+        id: cliente.id,
+        pessoaId: req.userId,
+        status: "TRANSFERINDO",
+        ativo: false,
+        Maquina: { none: {} },
+        Pagamento: { none: {} },
+        Cobranca: { none: {} },
+        funcionario: { none: {} },
+        PagamentoCliente: { none: {} },
+        CobrancasExtras: { none: {} },
+        FcmToken: { none: {} }
+      }
+    });
+
+    if (exclusao.count !== 1) {
+      return res.status(409).json({
+        error: "Cliente confirmado na Base 2, mas a limpeza da Base 1 precisa ser verificada."
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      clienteId: cliente.id,
+      servidorId: "base2",
+      retorno: "Cliente transferido e ativado com sucesso."
+    });
+
+  } catch {
+    console.error("Transferência de cliente não concluída.");
+
+    return res.status(503).json({
+      error: "Não foi possível concluir a transferência. Atualize a lista e verifique o cadastro antes de tentar novamente."
+    });
+  }
+});
+
 
 
 app.post("/inativar-cliente", verifyJwtPessoa, async (req, res) => {
