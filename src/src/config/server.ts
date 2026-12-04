@@ -3787,12 +3787,24 @@ app.post("/login-cliente", async (req, res) => {
     // check user password with hashed password stored in the database
     const validPassword = await bcrypt.compare(req.body.senha, user.senha);
 
-    if (!validPassword) {
-      if (NOTIFICACOES_LOGINS) {
-        notificarDiscord(DISCORD_WEBHOOKS.LOGINS, "Falha de login Cliente", `Tentativa de login sem sucesso para: ${req.body.email} ${ip}`);
-      }
-      throw new Error('Password or Email Invalid');
-    }
+    
+if (!validPassword) {
+  if (NOTIFICACOES_LOGINS) {
+    notificarDiscord(DISCORD_WEBHOOKS.LOGINS, "Falha de login Cliente", `Tentativa de login sem sucesso para: ${req.body.email} ${ip}`);
+  }
+  throw new Error('Password or Email Invalid');
+}
+
+// Impede o acesso de clientes aguardando aprovação
+if (
+  user.status === "ANALISE" ||
+  user.status === "TRANSFERINDO"
+) {
+  return res.status(403).json({
+    error: "Seu cadastro está aguardando aprovação."
+  });
+}
+
 
     await prisma.pix_Cliente.update({
       where: {
