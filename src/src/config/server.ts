@@ -4431,37 +4431,80 @@ app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
   }
 });
 
-app.post("/ativar-cliente", verifyJwtPessoa, async (req, res) => {
+
+app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
   try {
-    const cliente = await prisma.pix_Cliente.findUnique({
+    const { clienteId, dataVencimento } = req.body;
+
+    if (!clienteId || typeof clienteId !== "string") {
+      return res.status(400).json({
+        error: "ID do cliente inválido."
+      });
+    }
+
+    const vencimento = moment(
+      dataVencimento,
+      "YYYY-MM-DD",
+      true
+    );
+
+    if (!vencimento.isValid()) {
+      return res.status(400).json({
+        error: "Data de vencimento inválida."
+      });
+    }
+
+    const cliente = await prisma.pix_Cliente.findFirst({
       where: {
-        id: req.body.clienteId
-      },
-    })
+        id: clienteId,
+        pessoaId: req.userId
+      }
+    });
 
     if (!cliente) {
-      throw new Error('Client not found');
+      return res.status(404).json({
+        error: "Cliente não encontrado."
+      });
     }
-    console.log(req.body)
-    await prisma.pix_Cliente.update({
+
+    if (cliente.status === "TRANSFERINDO") {
+      return res.status(409).json({
+        error: "Cliente possui uma transferência em andamento."
+      });
+    }
+
+    const resultado = await prisma.pix_Cliente.updateMany({
       where: {
-        id: req.body.clienteId
+        id: clienteId,
+        pessoaId: req.userId,
+        status: cliente.status
       },
       data: {
         ativo: true,
         status: null,
-        dataVencimento: moment(req.body.dataVencimento).toDate()
+        dataVencimento: vencimento.toDate()
       }
     });
 
-    return res.status(200).json({ "retorno": `CLIENTE ${cliente.nome} DESBLOQUEADO` });
-  } catch (error) {
-    console.log(error)
-    const { message } = error as Error;
+    if (resultado.count !== 1) {
+      return res.status(409).json({
+        error: "O cadastro foi alterado durante a operação. Atualize a lista."
+      });
+    }
 
-    return res.status(403).json({ error: message });
+    return res.status(200).json({
+      retorno: `CLIENTE ${cliente.nome} DESBLOQUEADO`
+    });
+
+  } catch (error) {
+    console.error("Erro ao ativar cliente.");
+
+    return res.status(500).json({
+      error: "Erro ao ativar cliente."
+    });
   }
 });
+
 
 app.post("/inativar-cliente", verifyJwtPessoa, async (req, res) => {
   try {
