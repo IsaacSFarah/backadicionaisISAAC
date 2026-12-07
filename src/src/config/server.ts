@@ -5027,14 +5027,17 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       retorno: "Cliente transferido e ativado com sucesso."
     });
 
-  } catch {
-    console.error("Transferência de cliente não concluída.");
+  } catch (error: any) {
+  console.error("Transferência de cliente não concluída.", {
+    tipo: error?.name,
+    codigo: error?.code,
+    statusHTTP: error?.response?.status
+  });
 
-    return res.status(503).json({
-      error: "Não foi possível concluir a transferência. Atualize a lista e verifique o cadastro antes de tentar novamente."
-    });
-  }
-});
+  return res.status(503).json({
+    error: "Não foi possível concluir a transferência. Atualize a lista e verifique o cadastro antes de tentar novamente."
+  });
+}
 
 
 
