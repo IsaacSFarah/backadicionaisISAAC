@@ -4874,12 +4874,11 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
         _count: {
           select: {
             Maquina: true,
-            Pagamento: true,
-            Cobranca: true,
-            funcionario: true,
-            PagamentoCliente: true,
-            CobrancasExtras: true,
-            FcmToken: true
+Pagamento: true,
+Cobranca: true,
+PagamentoCliente: true,
+CobrancasExtras: true,
+FcmToken: true
           }
         }
       }
@@ -4900,8 +4899,16 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       });
     }
 
-    const possuiVinculos = Object.values(cliente._count)
-      .some((quantidade) => quantidade > 0);
+    const quantidadeFuncionarios = await prisma.funcionario.count({
+  where: {
+    clienteId: cliente.id
+  }
+});
+
+const possuiVinculos =
+  quantidadeFuncionarios > 0 ||
+  Object.values(cliente._count)
+    .some((quantidade) => quantidade > 0);
 
     if (
       possuiVinculos ||
@@ -4998,7 +5005,18 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       throw new Error("Ativação não confirmada.");
     }
 
-    const exclusao = await prisma.pix_Cliente.deleteMany({
+    const funcionariosAntesDaExclusao =
+  await prisma.funcionario.count({
+    where: {
+      clienteId: cliente.id
+    }
+  });
+
+if (funcionariosAntesDaExclusao > 0) {
+  return res.status(409).json({
+    error: "Cliente possui funcionários vinculados. Exclusão da origem bloqueada."
+  });
+}
       where: {
         id: cliente.id,
         pessoaId: req.userId,
@@ -5007,7 +5025,7 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
         Maquina: { none: {} },
         Pagamento: { none: {} },
         Cobranca: { none: {} },
-        funcionario: { none: {} },
+        
         PagamentoCliente: { none: {} },
         CobrancasExtras: { none: {} },
         FcmToken: { none: {} }
