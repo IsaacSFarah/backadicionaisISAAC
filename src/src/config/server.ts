@@ -4837,6 +4837,7 @@ app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
 
 
 
+
 app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
   try {
     if (obterBaseAtual() !== "base1") {
@@ -4874,11 +4875,11 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
         _count: {
           select: {
             Maquina: true,
-Pagamento: true,
-Cobranca: true,
-PagamentoCliente: true,
-CobrancasExtras: true,
-FcmToken: true
+            Pagamento: true,
+            Cobranca: true,
+            PagamentoCliente: true,
+            CobrancasExtras: true,
+            FcmToken: true
           }
         }
       }
@@ -4900,15 +4901,15 @@ FcmToken: true
     }
 
     const quantidadeFuncionarios = await prisma.funcionario.count({
-  where: {
-    clienteId: cliente.id
-  }
-});
+      where: {
+        clienteId: cliente.id
+      }
+    });
 
-const possuiVinculos =
-  quantidadeFuncionarios > 0 ||
-  Object.values(cliente._count)
-    .some((quantidade) => quantidade > 0);
+    const possuiVinculos =
+      quantidadeFuncionarios > 0 ||
+      Object.values(cliente._count)
+        .some((quantidade) => quantidade > 0);
 
     if (
       possuiVinculos ||
@@ -5006,17 +5007,19 @@ const possuiVinculos =
     }
 
     const funcionariosAntesDaExclusao =
-  await prisma.funcionario.count({
-    where: {
-      clienteId: cliente.id
-    }
-  });
+      await prisma.funcionario.count({
+        where: {
+          clienteId: cliente.id
+        }
+      });
 
-if (funcionariosAntesDaExclusao > 0) {
-  return res.status(409).json({
-    error: "Cliente possui funcionários vinculados. Exclusão da origem bloqueada."
-  });
-}
+    if (funcionariosAntesDaExclusao > 0) {
+      return res.status(409).json({
+        error: "Cliente possui funcionários vinculados. Exclusão da origem bloqueada."
+      });
+    }
+
+    const exclusao = await prisma.pix_Cliente.deleteMany({
       where: {
         id: cliente.id,
         pessoaId: req.userId,
@@ -5025,7 +5028,6 @@ if (funcionariosAntesDaExclusao > 0) {
         Maquina: { none: {} },
         Pagamento: { none: {} },
         Cobranca: { none: {} },
-        
         PagamentoCliente: { none: {} },
         CobrancasExtras: { none: {} },
         FcmToken: { none: {} }
@@ -5045,20 +5047,20 @@ if (funcionariosAntesDaExclusao > 0) {
       retorno: "Cliente transferido e ativado com sucesso."
     });
 
-  
   } catch (error: any) {
     console.error("Transferência de cliente não concluída.", {
-  tipo: error?.name,
-  codigo: error?.code,
-  statusHTTP: error?.response?.status,
-  mensagem: error?.message
-});
+      tipo: error?.name,
+      codigo: error?.code,
+      statusHTTP: error?.response?.status,
+      tabela: error?.meta?.table
+    });
 
     return res.status(503).json({
       error: "Não foi possível concluir a transferência. Atualize a lista e verifique o cadastro antes de tentar novamente."
     });
   }
 });
+
 
 
 
