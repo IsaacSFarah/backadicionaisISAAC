@@ -2543,6 +2543,42 @@ app.post("/maquina", verifyJwtPessoa, async (req: any, res) => {
   try {
     req.body.pessoaId = req.userId;
 
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+      if (
+        typeof req.body.clienteId !== "string" ||
+        !req.body.clienteId.trim()
+      ) {
+        return res.status(400).json({
+          error: "Cliente inválido."
+        });
+      }
+
+      const clienteAutorizado = await prisma.pix_Cliente.findFirst({
+        where: {
+          id: req.body.clienteId,
+          ...filtroClientesAdministrador(req.administrador)
+        },
+        select: {
+          id: true,
+          pessoaId: true
+        }
+      });
+
+      if (!clienteAutorizado) {
+        return res.status(403).json({
+          error: "Acesso a este cliente não autorizado."
+        });
+      }
+
+      req.body.clienteId = clienteAutorizado.id;
+      req.body.pessoaId = clienteAutorizado.pessoaId;
+
+      // Impede alterações de vínculos por relações aninhadas.
+      delete req.body.cliente;
+      delete req.body.pessoa;
+    }
+
     // Inicializa as condições com nome e clienteId, que são obrigatórios
     const condicoes: any[] = [
       {
@@ -2700,70 +2736,35 @@ app.put('/recuperar-id-maquina/:id', verifyJwtPessoa, async (req, res) => {
   }
 });
 
-//alterar máquina
-// app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
-//   try {
-//     // Verifique se já existe uma máquina com o mesmo nome, store_id ou maquininha_serial para este cliente, mas exclua a máquina atual
-//     const maquinaExistente = await prisma.pix_Maquina.findFirst({
-//       where: {
-//         AND: [
-//           { clienteId: req.body.clienteId }, // Filtra pelo cliente
-//           {
-//             OR: [
-//               { nome: req.body.nome },
-//               { store_id: req.body.store_id },
-//               { maquininha_serial: req.body.maquininha_serial }
-//             ]
-//           },
-//           { NOT: { id: req.body.id } } // Exclui a máquina atual da verificação
-//         ]
-//       },
-//       select: {
-//         id: true,
-//         nome: true,
-//         store_id: true,
-//         maquininha_serial: true
-//       }
-//     });
 
-//     if (maquinaExistente) {
-//       return res.status(400).json({
-//         error: `Já existe uma máquina com o nome (${maquinaExistente.nome}), store_id (${maquinaExistente.store_id}) ou maquininha_serial (${maquinaExistente.maquininha_serial}) para este cliente.`
-//       });
-//     }
-
-//     // Se não houver conflitos, atualiza a máquina
-//     const maquinaAtualizada = await prisma.pix_Maquina.update({
-//       where: {
-//         id: req.body.id,
-//       },
-//       data: {
-//         nome: req.body.nome,
-//         descricao: req.body.descricao,
-//         store_id: req.body.store_id,
-//         maquininha_serial: req.body.maquininha_serial,
-//         valorDoPulso: req.body.valorDoPulso,
-//         estoque: req.body.estoque
-//         // Adicione outros campos conforme necessário
-//       },
-//     });
-
-//     console.log('Máquina atualizada com sucesso:', maquinaAtualizada);
-
-//     return res.status(200).json(maquinaAtualizada);
-//   } catch (err: any) {
-//     console.log(err);
-//     return res.status(500).json({ error: `Erro ao atualizar a máquina: ${err.message}` });
-//   }
-// });
 
 app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
   try {
     // Buscar a máquina pelo id e retornar o clienteId
-    const maquina = await prisma.pix_Maquina.findFirst({
-      where: { id: req.body.id },
-      select: { clienteId: true }
+    if (req.tipoAdministrador === "SECUNDARIO") {
+  if (
+    typeof req.body.id !== "string" ||
+    !req.body.id.trim()
+  ) {
+    return res.status(400).json({
+      error: "ID da máquina inválido."
     });
+  }
+}
+
+const maquina = await prisma.pix_Maquina.findFirst({
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  select: { clienteId: true }
+});
 
     if (!maquina) {
       return res.status(404).json({
@@ -2838,9 +2839,18 @@ app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
     }
 
     const maquinaAtualizada = await prisma.pix_Maquina.update({
-      where: { id: req.body.id },
-      data: dataUpdate1,
-    });
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  data: dataUpdate1,
+});
 
     console.log(
       "Máquina atualizada com sucesso:",
@@ -2959,92 +2969,95 @@ app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
 });
 
 
-// //alterar máquina CLIENTE
-// app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
-//   try {
-//     // Verifique se já existe uma máquina com o mesmo nome, store_id ou maquininha_serial para este cliente, mas exclua a máquina atual
-//     const maquinaExistente = await prisma.pix_Maquina.findFirst({
-//       where: {
-//         AND: [
-//           { clienteId: req.body.clienteId }, // Filtra pelo cliente
-//           {
-//             OR: [
-//               { nome: req.body.nome },
-//               { store_id: req.body.store_id },
-//               { maquininha_serial: req.body.maquininha_serial }
-//             ]
-//           },
-//           { NOT: { id: req.body.id } } // Exclui a máquina atual da verificação
-//         ]
-//       },
-//       select: {
-//         id: true,
-//         nome: true,
-//         store_id: true,
-//         maquininha_serial: true
-//       }
-//     });
 
-//     if (maquinaExistente) {
-//       return res.status(400).json({
-//         error: `Já existe uma máquina com o nome (${maquinaExistente.nome}), store_id (${maquinaExistente.store_id}) ou maquininha_serial (${maquinaExistente.maquininha_serial}) para este cliente.`
-//       });
-//     }
 
-//     // Se não houver conflitos, atualiza a máquina
-//     const maquinaAtualizada = await prisma.pix_Maquina.update({
-//       where: {
-//         id: req.body.id,
-//       },
-//       data: {
-//         nome: req.body.nome,
-//         descricao: req.body.descricao,
-//         store_id: req.body.store_id,
-//         valorDoPulso: req.body.valorDoPulso,
-//         estoque: req.body.estoque
-//         // Adicione outros campos conforme necessário
-//       },
-//     });
-
-//     console.log('Máquina atualizada com sucesso:', maquinaAtualizada);
-
-//     return res.status(200).json(maquinaAtualizada);
-//   } catch (err: any) {
-//     console.log(err);
-//     return res.status(500).json({ error: `Erro ao atualizar a máquina: ${err.message}` });
-//   }
-// });
-
+//DELETAR MÁQUINA ADM
 //DELETAR MÁQUINA ADM
 app.delete("/maquina", verifyJwtPessoa, async (req: any, res) => {
   try {
 
     if (!req.body.id) {
-      return res.status(500).json({ error: `>>:informe o id da máquina que deseja deletar` });
+      return res.status(500).json({
+        error: `>>:informe o id da máquina que deseja deletar`
+      });
     }
 
-    const deletedPagamento = await prisma.pix_Pagamento.deleteMany({
-      where: {
-        maquinaId: req.body.id,
-      },
-    });
+    if (req.tipoAdministrador === "SECUNDARIO") {
 
-    const deletedMaquina = await prisma.pix_Maquina.delete({
-      where: {
-        id: req.body.id,
-      },
+      if (
+        typeof req.body.id !== "string" ||
+        !req.body.id.trim()
+      ) {
+        return res.status(400).json({
+          error: "ID da máquina inválido."
+        });
+      }
+
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        req.body.id
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
+    }
+
+    const deletedMaquina = await prisma.$transaction(async (tx) => {
+
+      await tx.pix_Pagamento.deleteMany({
+        where: {
+          maquinaId: req.body.id,
+          ...(req.tipoAdministrador === "SECUNDARIO"
+            ? {
+                maquina: {
+                  cliente: filtroClientesAdministrador(
+                    req.administrador
+                  )
+                }
+              }
+            : {})
+        },
+      });
+
+      return await tx.pix_Maquina.delete({
+        where: {
+          id: req.body.id,
+          ...(req.tipoAdministrador === "SECUNDARIO"
+            ? {
+                cliente: filtroClientesAdministrador(
+                  req.administrador
+                )
+              }
+            : {})
+        },
+      });
+
     });
 
     if (deletedMaquina) {
-      console.log('Máquina removida com sucesso:', deletedMaquina.nome);
-      return res.status(200).json(`Máquina: ${deletedMaquina.nome} removida.`);
+      console.log(
+        'Máquina removida com sucesso:',
+        deletedMaquina.nome
+      );
+
+      return res.status(200).json(
+        `Máquina: ${deletedMaquina.nome} removida.`
+      );
     } else {
-      return res.status(200).json(`Máquina não encontrada.`);
+      return res.status(200).json(
+        `Máquina não encontrada.`
+      );
     }
 
   } catch (err: any) {
     console.log(err);
-    return res.status(500).json({ error: `>>:${err.message}` });
+    return res.status(500).json({
+      error: `>>:${err.message}`
+    });
   }
 });
 
@@ -3539,14 +3552,45 @@ app.post("/credito-remoto", verifyJwtPessoa, async (req: any, res) => {
 
   try {
 
-    const maquina = await prisma.pix_Maquina.findUnique({
-      where: {
-        id: req.body.id,
-      },
-      include: {
-        cliente: true,
-      },
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+  if (
+    typeof req.body.id !== "string" ||
+    !req.body.id.trim()
+  ) {
+    return res.status(400).json({
+      retorno: "ID DA MÁQUINA INVÁLIDO"
     });
+  }
+
+  const autorizado = await podeAcessarMaquina(
+    prisma,
+    req.userId,
+    req.body.id
+  );
+
+  if (!autorizado) {
+    return res.status(403).json({
+      retorno: "ACESSO A ESTA MÁQUINA NÃO AUTORIZADO"
+    });
+  }
+}
+
+const maquina = await prisma.pix_Maquina.findUnique({
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  include: {
+    cliente: true,
+  },
+});
 
     // ==============================
     // VERIFICA SE A MÁQUINA EXISTE
@@ -3631,15 +3675,22 @@ app.post("/credito-remoto", verifyJwtPessoa, async (req: any, res) => {
     // GRAVA O CRÉDITO NA MÁQUINA
     // ==============================
     await prisma.pix_Maquina.update({
-      where: {
-        id: maquina.id
-      },
-      data: {
-        valorDoPix: valorCredito,
-        metodoPagamento: "REMOTO",
-        ultimoPagamentoRecebido: new Date()
-      }
-    });
+  where: {
+    id: maquina.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  data: {
+    valorDoPix: valorCredito,
+    metodoPagamento: "REMOTO",
+    ultimoPagamentoRecebido: new Date()
+  }
+});
 
     console.log(`
 ========================================
@@ -9431,8 +9482,15 @@ app.get("/creditos-remotos-client", verifyJWT, async (req: any, res) => {
 
 app.get("/machines-adm", verifyJwtPessoa, async (req: any, res) => {
   try {
-    // Busca todas as máquinas e inclui a relação com o cliente
+    // Busca as máquinas autorizadas para o administrador
     const maquinas = await prisma.pix_Maquina.findMany({
+      where: req.tipoAdministrador === "SECUNDARIO"
+        ? {
+            cliente: filtroClientesAdministrador(
+              req.administrador
+            )
+          }
+        : {},
       include: {
         cliente: {
           select: {
