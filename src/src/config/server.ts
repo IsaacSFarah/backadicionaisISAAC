@@ -39,7 +39,8 @@ import {
 import {
   obterBaseAuthAdmin,
   obterChaveAuthAdmin,
-  validarChaveAuthAdmin
+  validarChaveAuthAdmin,
+  autenticarPrincipalNaBase
 } from "./admin-auth";
 
 
@@ -4351,6 +4352,140 @@ app.post("/internal/admin-auth/principal", async (req, res) => {
 
 // =============================================
 // FIM DA AUTENTICAÇÃO INTERNA DO ADM PRINCIPAL
+// =============================================
+
+// =============================================
+// IKPAY - LOGIN ADMINISTRATIVO UNIFICADO
+// =============================================
+
+app.post("/login-adm-unificado", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
+    // Somente a Base 1 pode iniciar o login unificado.
+    if (obterBaseAuthAdmin() !== "base1") {
+      return res.status(403).json({
+        error: "Base não autorizada."
+      });
+    }
+
+    const { email, senha } = req.body || {};
+
+    if (
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof senha !== "string" ||
+      !senha ||
+      Buffer.byteLength(senha, "utf8") > 72
+    ) {
+      return res.status(400).json({
+        error: "Credenciais inválidas."
+      });
+    }
+
+    // Autentica o administrador na Base 1.
+    const usuario = await prisma.pix_Pessoa.findUnique({
+      where: {
+        email: email.trim()
+      }
+    });
+
+    if (!usuario) {
+      return res.status(403).json({
+        error: "E-mail ou senha inválidos."
+      });
+    }
+
+    const senhaValida = await bcrypt.compare(
+      senha,
+      usuario.senha
+    );
+
+    if (!senhaValida) {
+      return res.status(403).json({
+        error: "E-mail ou senha inválidos."
+      });
+    }
+
+    // Identifica o tipo de administrador.
+    const administrador = await identificarAdministrador(
+      prisma,
+      usuario.id
+    );
+
+    if (!administrador) {
+      return res.status(403).json({
+        error: "Administrador não autorizado."
+      });
+    }
+
+    // O secundário permanece bloqueado nesta etapa.
+    if (administrador.tipo !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso administrativo ainda não habilitado."
+      });
+    }
+
+    // Solicita os tokens das outras bases.
+    const [base2, base3] = await Promise.all([
+      autenticarPrincipalNaBase("base2"),
+      autenticarPrincipalNaBase("base3")
+    ]);
+
+    // Gera o token da Base 1.
+    const tokenBase1 = jwt.sign(
+      {
+        userId: administrador.id
+      },
+      SECRET_PESSOA as string,
+      {
+        expiresIn: 3600
+      }
+    );
+
+    const ultimoAcesso = new Date();
+
+    await prisma.pix_Pessoa.update({
+      where: {
+        id: administrador.id
+      },
+      data: {
+        ultimoAcesso
+      }
+    });
+
+    return res.json({
+      id: administrador.id,
+      email: administrador.email,
+      name: administrador.nome,
+      type: "pessoa",
+      key: "ADMIN",
+      tipoAdministrador: "PRINCIPAL",
+      lastLogin: ultimoAcesso,
+      token: tokenBase1,
+
+      tokens: {
+        base1: tokenBase1,
+        base2: base2.token,
+        base3: base3.token
+      },
+
+      administradoresIds: {
+        base1: administrador.id,
+        base2: base2.id,
+        base3: base3.id
+      }
+    });
+
+  } catch {
+    return res.status(503).json({
+      error: "Não foi possível realizar a autenticação administrativa nas três bases."
+    });
+  }
+});
+
+// =============================================
+// FIM DO LOGIN ADMINISTRATIVO UNIFICADO
 // =============================================
 
 //login ADM 
