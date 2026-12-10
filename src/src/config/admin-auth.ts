@@ -5,7 +5,7 @@ import {
 } from "crypto";
 
 import axios from "axios";
-
+import { PrismaClient } from "@prisma/client";
 const axiosAdminAuth = axios.create();
 
 delete axiosAdminAuth.defaults.headers.common["Authorization"];
@@ -13,9 +13,7 @@ delete axiosAdminAuth.defaults.headers.common["authorization"];
 export type BaseAuthRemota = "base2" | "base3";
 
 const VALIDADE_SOLICITACAO = 30000;
-const LIMITE_NONCES = 10000;
 
-const noncesUtilizados = new Map<string, number>();
 
 // Identifica a base atual.
 export function obterBaseAuthAdmin(): string {
@@ -85,10 +83,11 @@ function gerarAssinatura(
 }
 
 // Valida a assinatura e os dados da solicitação.
-export function validarSolicitacaoAuthAdmin(
+export async function validarSolicitacaoAuthAdmin(
+  prisma: PrismaClient,
   dados: any,
   assinatura: unknown
-): boolean {
+): Promise<boolean> {
   const baseAtual = obterBaseAuthAdmin();
 
   if (
@@ -143,29 +142,42 @@ export function validarSolicitacaoAuthAdmin(
     return false;
   }
 
-  // Remove registros que já expiraram.
-  for (const [nonce, expiracao] of noncesUtilizados) {
-    if (expiracao < agora) {
-      noncesUtilizados.delete(nonce);
+  // Remove solicitações expiradas.
+await prisma.adminAuthNonce.deleteMany({
+  where: {
+    expiraEm: {
+      lt: new Date(agora)
     }
   }
+});
 
-  // Impede a reutilização da solicitação.
-  if (noncesUtilizados.has(dados.nonce)) {
-    return false;
-  }
+// Confirma novamente a validade antes do registro.
+if (
+  Math.abs(Date.now() - dados.timestamp) >
+  VALIDADE_SOLICITACAO
+) {
+  return false;
+}
 
-  // Evita crescimento ilimitado da memória.
-  if (noncesUtilizados.size >= LIMITE_NONCES) {
-    return false;
-  }
-
-  noncesUtilizados.set(
-    dados.nonce,
-    dados.timestamp + VALIDADE_SOLICITACAO
-  );
+// Registra a solicitação de forma persistente.
+try {
+  await prisma.adminAuthNonce.create({
+    data: {
+      nonce: dados.nonce,
+      expiraEm: new Date(
+        dados.timestamp + VALIDADE_SOLICITACAO
+      )
+    }
+  });
 
   return true;
+
+} catch (erro: any) {
+  if (erro?.code === "P2002") {
+    return false;
+  }
+
+  throw erro;
 }
 
 // Obtém o endereço configurado da base.
