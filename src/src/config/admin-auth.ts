@@ -1,5 +1,17 @@
-import { timingSafeEqual } from "crypto";
+import {
+  timingSafeEqual,
+  createHmac,
+  randomBytes
+} from "crypto";
+
 import axios from "axios";
+
+export type BaseAuthRemota = "base2" | "base3";
+
+const VALIDADE_SOLICITACAO = 30000;
+const LIMITE_NONCES = 10000;
+
+const noncesUtilizados = new Map<string, number>();
 
 // Identifica a base atual.
 export function obterBaseAuthAdmin(): string {
@@ -34,28 +46,123 @@ export function obterChaveAuthAdmin(): string {
   return chave;
 }
 
-// Valida a chave recebida.
-export function validarChaveAuthAdmin(
-  chaveRecebida: unknown
-): boolean {
-  if (typeof chaveRecebida !== "string") {
-    return false;
-  }
-
-  const chaveConfigurada = obterChaveAuthAdmin();
-
-  const esperada = Buffer.from(chaveConfigurada, "utf8");
-  const recebida = Buffer.from(chaveRecebida, "utf8");
-
-  if (esperada.length !== recebida.length) {
-    return false;
-  }
-
-  return timingSafeEqual(esperada, recebida);
+// Formato da solicitação interna.
+interface SolicitacaoAuthAdmin {
+  origem: "base1";
+  destino: BaseAuthRemota;
+  tipoAdministrador: "PRINCIPAL";
+  administradorId: string;
+  timestamp: number;
+  nonce: string;
 }
 
-// Bases disponíveis para autenticação remota.
-export type BaseAuthRemota = "base2" | "base3";
+// Gera a assinatura criptográfica.
+function gerarAssinatura(
+  dados: SolicitacaoAuthAdmin
+): string {
+  const conteudo = JSON.stringify([
+    "IKPAY_ADMIN_AUTH_V1",
+    "POST",
+    "/internal/admin-auth/principal",
+    dados.origem,
+    dados.destino,
+    dados.tipoAdministrador,
+    dados.administradorId,
+    dados.timestamp,
+    dados.nonce
+  ]);
+
+  return createHmac(
+    "sha256",
+    Buffer.from(obterChaveAuthAdmin(), "hex")
+  )
+    .update(conteudo, "utf8")
+    .digest("hex");
+}
+
+// Valida a assinatura e os dados da solicitação.
+export function validarSolicitacaoAuthAdmin(
+  dados: any,
+  assinatura: unknown
+): boolean {
+  const baseAtual = obterBaseAuthAdmin();
+
+  if (
+    baseAtual !== "base2" &&
+    baseAtual !== "base3"
+  ) {
+    return false;
+  }
+
+  if (
+    !dados ||
+    dados.origem !== "base1" ||
+    dados.destino !== baseAtual ||
+    dados.tipoAdministrador !== "PRINCIPAL" ||
+    typeof dados.administradorId !== "string" ||
+    !dados.administradorId.trim() ||
+    dados.administradorId.length > 128 ||
+    !Number.isSafeInteger(dados.timestamp) ||
+    typeof dados.nonce !== "string" ||
+    !/^[a-f0-9]{64}$/.test(dados.nonce) ||
+    typeof assinatura !== "string" ||
+    !/^[a-f0-9]{64}$/.test(assinatura)
+  ) {
+    return false;
+  }
+
+  const agora = Date.now();
+
+  // Rejeita solicitações expiradas ou fora
+  // da tolerância de horário.
+  if (
+    Math.abs(agora - dados.timestamp) >
+    VALIDADE_SOLICITACAO
+  ) {
+    return false;
+  }
+
+  const esperada = Buffer.from(
+    gerarAssinatura(dados),
+    "hex"
+  );
+
+  const recebida = Buffer.from(
+    assinatura,
+    "hex"
+  );
+
+  if (
+    esperada.length !== recebida.length ||
+    !timingSafeEqual(esperada, recebida)
+  ) {
+    return false;
+  }
+
+  // Remove registros que já expiraram.
+  for (const [nonce, expiracao] of noncesUtilizados) {
+    if (expiracao < agora) {
+      noncesUtilizados.delete(nonce);
+    }
+  }
+
+  // Impede a reutilização da solicitação.
+  if (noncesUtilizados.has(dados.nonce)) {
+    return false;
+  }
+
+  // Evita crescimento ilimitado da memória.
+  if (noncesUtilizados.size >= LIMITE_NONCES) {
+    return false;
+  }
+
+  noncesUtilizados.set(
+    dados.nonce,
+    dados.timestamp + VALIDADE_SOLICITACAO
+  );
+
+  return true;
+}
 
 // Obtém o endereço configurado da base.
 function obterUrlBaseAuthAdmin(
@@ -91,9 +198,11 @@ function obterUrlBaseAuthAdmin(
 }
 
 // Solicita o token do ADM principal em outra base.
-// Deve ser chamada somente após autenticar o ADM principal.
+// Deve ser chamada somente após validar
+// as credenciais do ADM principal na Base 1.
 export async function autenticarPrincipalNaBase(
-  base: BaseAuthRemota
+  base: BaseAuthRemota,
+  administradorId: string
 ) {
   if (obterBaseAuthAdmin() !== "base1") {
     throw new Error(
@@ -105,19 +214,35 @@ export async function autenticarPrincipalNaBase(
     throw new Error("Base de destino inválida.");
   }
 
+  if (
+    typeof administradorId !== "string" ||
+    !administradorId.trim() ||
+    administradorId.length > 128
+  ) {
+    throw new Error("Administrador inválido.");
+  }
+
   const url = obterUrlBaseAuthAdmin(base);
+
+  const solicitacao: SolicitacaoAuthAdmin = {
+    origem: "base1",
+    destino: base,
+    tipoAdministrador: "PRINCIPAL",
+    administradorId,
+    timestamp: Date.now(),
+    nonce: randomBytes(32).toString("hex")
+  };
+
+  const assinatura = gerarAssinatura(solicitacao);
 
   try {
     const resposta = await axios.post(
       `${url}/internal/admin-auth/principal`,
-      {
-        tipoAdministrador: "PRINCIPAL"
-      },
+      solicitacao,
       {
         headers: {
           "Content-Type": "application/json",
-          "x-ikpay-admin-auth-secret":
-            obterChaveAuthAdmin()
+          "x-ikpay-admin-auth-signature": assinatura
         },
         timeout: 10000,
         maxRedirects: 0
