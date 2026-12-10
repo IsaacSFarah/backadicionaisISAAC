@@ -38,8 +38,7 @@ import {
 
 import {
   obterBaseAuthAdmin,
-  obterChaveAuthAdmin,
-  validarChaveAuthAdmin,
+  validarSolicitacaoAuthAdmin,
   autenticarPrincipalNaBase
 } from "./admin-auth";
 
@@ -1286,6 +1285,85 @@ async function verifyJwtPessoa(
 }
 
 
+async function verifyJwtAdmComPermissoes(
+  req: any,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+
+  const token = req.headers["x-access-token"];
+
+  if (typeof token !== "string" || !token) {
+    res.status(401).json({
+      error: "Token não fornecido."
+    });
+    return;
+  }
+
+  let decoded: any;
+
+  try {
+    decoded = jwt.verify(
+      token,
+      SECRET_PESSOA as string
+    );
+  } catch {
+    res.status(401).json({
+      error: "Token inválido ou expirado."
+    });
+    return;
+  }
+
+  try {
+    const administrador =
+      await identificarAdministrador(
+        prisma,
+        decoded?.userId
+      );
+
+    if (!administrador) {
+      res.status(401).json({
+        error: "Administrador não encontrado."
+      });
+      return;
+    }
+
+    if (
+      administrador.tipo !== "PRINCIPAL" &&
+      administrador.tipo !== "SECUNDARIO"
+    ) {
+      res.status(403).json({
+        error: "Acesso administrativo não autorizado."
+      });
+      return;
+    }
+
+    // Bloqueio de segurança do ADM secundário.
+    if (
+      administrador.tipo === "SECUNDARIO" &&
+      process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
+    ) {
+      res.status(403).json({
+        error: "Acesso administrativo ainda não habilitado."
+      });
+      return;
+    }
+
+    req.userId = administrador.id;
+    req.administrador = administrador;
+    req.tipoAdministrador = administrador.tipo;
+
+  } catch {
+    res.status(503).json({
+      error: "Não foi possível verificar o acesso administrativo."
+    });
+    return;
+  }
+
+  next();
+}
+
+
 
 /**
  * Formata o tempo em horas e minutos
@@ -2070,8 +2148,7 @@ app.post("/cliente", verifyJwtPessoa, async (req: any, res) => {
   }
 });
 
-app.put("/cliente", verifyJwtPessoa, async (req: any, res) => {
-
+app.put("/cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
 
@@ -2288,8 +2365,7 @@ app.post("/funcionario", verifyJWT, async (req: any, res) => {
 
 
 
-app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) => {
-  const { id } = req.params;
+app.put('/alterar-cliente-adm-new/:id', verifyJwtAdmComPermissoes, async (req: any, res) => {  const { id } = req.params;
 
   const {
     nome,
@@ -2547,7 +2623,7 @@ app.post("/cliente-trocar-senha-himself", verifyJWT, async (req: any, res) => {
 // });
 
 //cadastrar nova máquina adm
-app.post("/maquina", verifyJwtPessoa, async (req: any, res) => {
+app.post("/maquina", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     req.body.pessoaId = req.userId;
 
@@ -2767,8 +2843,8 @@ app.put('/recuperar-id-maquina/:id', verifyJwtPessoa, async (req, res) => {
 
 
 
-app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
-  try {
+app.put("/maquina", verifyJwtAdmComPermissoes,
+        try {
     // Buscar a máquina pelo id e retornar o clienteId
     if (req.tipoAdministrador === "SECUNDARIO") {
   if (
@@ -3002,8 +3078,8 @@ app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
 
 //DELETAR MÁQUINA ADM
 //DELETAR MÁQUINA ADM
-app.delete("/maquina", verifyJwtPessoa, async (req: any, res) => {
-  try {
+app.delete("/maquina", verifyJwtAdmComPermissoes,
+           try {
 
     if (!req.body.id) {
       return res.status(500).json({
@@ -3577,8 +3653,7 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
 
 
 //SIMULA UM CRÉDITO REMOTO ADM
-app.post("/credito-remoto", verifyJwtPessoa, async (req: any, res) => {
-
+app.post("/credito-remoto", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
     if (req.tipoAdministrador === "SECUNDARIO") {
@@ -4287,13 +4362,14 @@ app.post("/internal/admin-auth/principal", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
 
   try {
-    const chave = req.headers["x-ikpay-admin-auth-secret"];
+   const assinatura =
+  req.headers["x-ikpay-admin-auth-signature"];
 
-    if (!validarChaveAuthAdmin(chave)) {
-      return res.status(403).json({
-        error: "Autenticação interna não autorizada."
-      });
-    }
+if (!validarSolicitacaoAuthAdmin(req.body, assinatura)) {
+  return res.status(403).json({
+    error: "Autenticação interna não autorizada."
+  });
+}
 
     const baseAtual = obterBaseAuthAdmin();
 
@@ -4949,8 +5025,7 @@ app.get("/maquinas", verifyJWT, async (req: any, res) => {
 });
 
 
-app.get("/maquinas-adm", verifyJwtPessoa, async (req: any, res) => {
-
+app.get("/maquinas-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
     if (req.tipoAdministrador === "SECUNDARIO") {
@@ -5118,7 +5193,7 @@ status: {
   }
 });
 
-app.put("/clientes/:id/atualizar-cadastro", verifyJwtPessoa, async (req: any, res) => {
+app.put("/clientes/:id/atualizar-cadastro", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     const { id } = req.params;
     const { cpf, telefone } = req.body;
@@ -5190,7 +5265,7 @@ app.put("/clientes/:id/atualizar-cadastro", verifyJwtPessoa, async (req: any, re
 
 
 
-app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
+app.get("/clientes", verifyJwtAdmComPermissoes, async (req: any, res) => {
   console.log(`${req.userId} acessou a rota que busca todos os clientes e suas máquinas.`);
   try {
     const clientesComMaquinas = await prisma.pix_Cliente.findMany({
@@ -5485,7 +5560,7 @@ app.post("/internal/client-transfer/confirm", async (req, res) => {
 
 
 
-app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
+app.post("/ativar-cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     const { clienteId, dataVencimento } = req.body;
 
@@ -5792,7 +5867,7 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
 
 
 
-app.post("/inativar-cliente", verifyJwtPessoa, async (req: any, res) => {
+app.post("/inativar-cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
     // Verifica a permissão do ADM secundário.
@@ -7610,8 +7685,7 @@ app.get("/pagamentos/:maquinaId", verifyJWT, async (req: any, res) => {
 });
 
 //RELATORIO DE PAGAMENTOS POR MÁQUINA
-app.get("/pagamentos-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => {
-
+app.get("/pagamentos-adm/:maquinaId", verifyJwtAdmComPermissoes, async (req: any, res) => {
   console.log(`${req.params.maquinaId} acessou a rota de pagamentos.`);
 
   try {
@@ -7911,8 +7985,7 @@ app.post("/pagamentos-periodo/:maquinaId", verifyJWT, async (req: any, res) => {
 });
 
 //RELATORIO DE PAGAMENTOS POR MÁQUINA POR PERÍODO
-app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => {
-
+app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
     // Verifica a permissão do ADM secundário.
@@ -10104,8 +10177,7 @@ async function registrarCreditoRemoto(email: string, ip: string, idMaquina: stri
   }
 }
 
-app.get("/creditos-remotos-adm", verifyJwtPessoa, async (req: any, res) => {
-  try {
+app.get("/creditos-remotos-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {  try {
     const { idMaquina } = req.query;
 
     // Verifica se o idMaquina foi fornecido
@@ -10182,8 +10254,7 @@ app.get("/creditos-remotos-client", verifyJWT, async (req: any, res) => {
 });
 
 
-app.get("/machines-adm", verifyJwtPessoa, async (req: any, res) => {
-  try {
+app.get("/machines-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {  try {
     // Busca as máquinas autorizadas para o administrador
     const maquinas = await prisma.pix_Maquina.findMany({
       where: req.tipoAdministrador === "SECUNDARIO"
@@ -12488,14 +12559,14 @@ if (req.tipoAdministrador === "SECUNDARIO") {
 // =====================================
 app.get(
   "/admin/mensalidades",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   listarMensalidadesAdmin
 );
 
 app.patch(
   "/admin/mensalidades/:id/confirmar-pagamento",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   confirmarPagamentoMensalidade
 );
@@ -12507,28 +12578,28 @@ app.patch(
 
 app.post(
   "/admin/cobrancas-extras",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   cadastrarCobrancaExtra
 );
 
 app.get(
   "/admin/cobrancas-extras",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   listarCobrancasExtrasAdmin
 );
 
 app.patch(
   "/admin/cobrancas-extras/:id/quitar",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   quitarCobrancaExtra
 );
 
 app.patch(
   "/admin/cobrancas-extras/:id/cancelar",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   cancelarCobrancaExtra
 );
