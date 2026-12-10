@@ -177,7 +177,8 @@ try {
     return false;
   }
 
-  throw erro;
+    throw erro;
+}
 }
 
 // Obtém o endereço configurado da base.
