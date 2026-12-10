@@ -4337,10 +4337,32 @@ app.get("/maquinas-adm", verifyJwtPessoa, async (req: any, res) => {
 
   try {
 
-    const maquinas = await prisma.pix_Maquina.findMany({
-      where: {
-        clienteId: req.query.id,
-      },
+    if (req.tipoAdministrador === "SECUNDARIO") {
+  if (
+    typeof req.query.id !== "string" ||
+    !(await podeAcessarCliente(
+      prisma,
+      req.userId,
+      req.query.id
+    ))
+  ) {
+    return res.status(403).json({
+      error: "Acesso a este cliente não autorizado."
+    });
+  }
+}
+
+const maquinas = await prisma.pix_Maquina.findMany({
+  where: {
+    clienteId: req.query.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
       orderBy: {
         dataInclusao: 'desc', // 'asc' para ordenação ascendente, 'desc' para ordenação descendente.
       },
