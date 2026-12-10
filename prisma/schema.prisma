@@ -34,14 +34,15 @@ model Pix_Maquina {
 }
 
 model Pix_Pessoa {
-  id           String        @id @default(uuid())
-  nome         String
-  email        String        @unique
-  senha        String
-  dataInclusao DateTime      @default(now())
-  ultimoAcesso DateTime?
-  Pix_Cliente  Pix_Cliente[]
-  Maquina      Pix_Maquina[]
+  id                String                   @id @default(uuid())
+  nome              String
+  email             String                   @unique
+  senha             String
+  dataInclusao      DateTime                 @default(now())
+  ultimoAcesso      DateTime?
+  Pix_Cliente       Pix_Cliente[]
+  Maquina           Pix_Maquina[]
+  permissoesCliente AdminClientePermissao[]
 }
 
 model Pix_Cliente {
@@ -78,10 +79,11 @@ model Pix_Cliente {
   PagamentoCliente     Pix_PagamentoCliente[]
   CobrancasExtras      Pix_CobrancaExtra[]
   FcmToken             Pix_FcmToken[]
- notificarMaquinaOn     Boolean @default(true)
+  notificarMaquinaOn     Boolean @default(true)
   notificarMaquinaOff    Boolean @default(true)
   notificarPagamentos    Boolean @default(true)
   notificarSaidaProduto  Boolean @default(true)
+  permissoesAdmin        AdminClientePermissao[]
 }
   
 model Pix_Pagamento {
@@ -258,4 +260,18 @@ model Pix_ParcelaExtra {
   @@index([competencia])
   @@index([mensalidadeId])
   @@map("parcelas-extras")
+}
+
+
+model AdminClientePermissao {
+  adminId    String
+  clienteId  String
+  criadoEm   DateTime @default(now())
+
+  admin      Pix_Pessoa  @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  cliente    Pix_Cliente @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+
+  @@id([adminId, clienteId])
+  @@index([clienteId])
+  @@map("admin_cliente_permissoes")
 }
