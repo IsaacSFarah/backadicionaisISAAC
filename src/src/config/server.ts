@@ -1324,11 +1324,10 @@ async function verifyJwtPessoa(
   }
 
   try {
-
     const administrador =
       await identificarAdministrador(
         prisma,
-        decoded.userId
+        decoded?.userId
       );
 
     if (!administrador) {
@@ -1338,16 +1337,10 @@ async function verifyJwtPessoa(
       return;
     }
 
-    // Bloqueio temporário até a conclusão
-    // das permissões por cliente.
-    if (
-  administrador.tipo === "SECUNDARIO" &&
-  process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
-) {
-  return res.status(403).json({
-    error: "Acesso administrativo ainda não habilitado."
-  });
-}
+    if (administrador.tipo !== "PRINCIPAL") {
+      res.status(403).json({
+        error: "Acesso administrativo não autorizado."
+      });
       return;
     }
 
@@ -1355,10 +1348,7 @@ async function verifyJwtPessoa(
     req.administrador = administrador;
     req.tipoAdministrador = administrador.tipo;
 
-    next();
-
   } catch {
-
     console.error(
       "Erro ao verificar administrador."
     );
@@ -1366,8 +1356,10 @@ async function verifyJwtPessoa(
     res.status(503).json({
       error: "Não foi possível verificar o acesso administrativo."
     });
-
+    return;
   }
+
+  next();
 }
 
 
@@ -4581,12 +4573,15 @@ app.post("/login-adm-unificado", limitarLoginAdm, async (req, res) => {
       });
     }
 
-    // O secundário permanece bloqueado nesta etapa.
-    if (administrador.tipo !== "PRINCIPAL") {
-      return res.status(403).json({
-        error: "Acesso administrativo ainda não habilitado."
-      });
-    }
+    // Bloqueio de segurança do ADM secundário.
+if (
+  administrador.tipo === "SECUNDARIO" &&
+  process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
+) {
+  return res.status(403).json({
+    error: "Acesso administrativo ainda não habilitado."
+  });
+}
 
     const [base2, base3] = await Promise.all(
   administrador.tipo === "PRINCIPAL"
@@ -4656,8 +4651,11 @@ app.post("/login-adm-unificado", limitarLoginAdm, async (req, res) => {
 // =============================================
 
 //login ADM 
-app.post("/login-pessoa", limitarLoginAdm, async
-         try {
+
+app.post("/login-pessoa", limitarLoginAdm, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
     const user = await prisma.pix_Pessoa.findUnique({
