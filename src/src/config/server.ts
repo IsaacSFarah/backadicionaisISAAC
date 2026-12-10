@@ -2070,9 +2070,12 @@ app.put("/cliente", verifyJwtPessoa, async (req: any, res) => {
     req.body.pessoaId = req.userId;
 
     var clienteAtualizado = await prisma.pix_Cliente.update({
-      where: {
-        id: req.body.id,
-      },
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : {})
+  },
       data:
       {
         nome: req.body.nome,
