@@ -12143,11 +12143,7 @@ if (req.tipoAdministrador === "SECUNDARIO") {
       mensagem: "Cobrança extra cadastrada com sucesso",
       cobranca: resultado,
     });
-  } catch (erro: any) {
-    if (
-      typeof erro?.message === "string" &&
-      erro.message.startsWith("COMPETENCIA_FECHADA:")
-      } catch (erro: any) {
+    } catch (erro: any) {
 
     if (erro?.message === "ACESSO_CLIENTE_NEGADO") {
       return res.status(403).json({
