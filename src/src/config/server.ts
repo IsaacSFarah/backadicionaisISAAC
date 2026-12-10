@@ -39,7 +39,8 @@ import {
 import {
   obterBaseAuthAdmin,
   validarSolicitacaoAuthAdmin,
-  autenticarPrincipalNaBase
+  autenticarPrincipalNaBase,
+  autenticarSecundarioNaBase
 } from "./admin-auth";
 
 
@@ -347,6 +348,87 @@ let valordoPixPlaquinhaPixMP: number | null = null;
 
 // Inicialização do Express
 const app = express();
+
+const tentativasLoginAdm = new Map<
+  string,
+  { quantidade: number; expiraEm: number }
+>();
+
+const LIMITE_TENTATIVAS_LOGIN_ADM = 10;
+const JANELA_LOGIN_ADM_MS = 15 * 60 * 1000;
+const LIMITE_REGISTROS_LOGIN_ADM = 10000;
+
+function limitarLoginAdm(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const agora = Date.now();
+
+  for (const [chave, registro] of tentativasLoginAdm) {
+    if (registro.expiraEm <= agora) {
+      tentativasLoginAdm.delete(chave);
+    }
+  }
+
+  const email = req.body?.email;
+
+  if (
+    typeof email !== "string" ||
+    !email.trim() ||
+    email.length > 254
+  ) {
+    res.status(400).json({
+      error: "Credenciais inválidas."
+    });
+    return;
+  }
+
+  const chave = email.trim().toLowerCase();
+
+  let registro = tentativasLoginAdm.get(chave);
+
+  if (!registro) {
+    if (
+      tentativasLoginAdm.size >=
+      LIMITE_REGISTROS_LOGIN_ADM
+    ) {
+      res.status(429).json({
+        error: "Muitas solicitações. Tente novamente mais tarde."
+      });
+      return;
+    }
+
+    registro = {
+      quantidade: 0,
+      expiraEm: agora + JANELA_LOGIN_ADM_MS
+    };
+
+    tentativasLoginAdm.set(chave, registro);
+  }
+
+  if (
+    registro.quantidade >=
+    LIMITE_TENTATIVAS_LOGIN_ADM
+  ) {
+    res.setHeader(
+      "Retry-After",
+      String(
+        Math.ceil((registro.expiraEm - agora) / 1000)
+      )
+    );
+
+    res.status(429).json({
+      error: "Muitas tentativas de login. Tente novamente mais tarde."
+    });
+    return;
+  }
+
+  registro.quantidade++;
+
+  next();
+}
+
 const httpServer = createServer(app);
 
 const processandoWebhooks = new Set<string>();
@@ -1258,10 +1340,14 @@ async function verifyJwtPessoa(
 
     // Bloqueio temporário até a conclusão
     // das permissões por cliente.
-    if (administrador.tipo !== "PRINCIPAL") {
-      res.status(403).json({
-        error: "Acesso administrativo não autorizado."
-      });
+    if (
+  administrador.tipo === "SECUNDARIO" &&
+  process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
+) {
+  return res.status(403).json({
+    error: "Acesso administrativo ainda não habilitado."
+  });
+}
       return;
     }
 
@@ -4365,7 +4451,7 @@ app.post("/internal/admin-auth/principal", async (req, res) => {
    const assinatura =
   req.headers["x-ikpay-admin-auth-signature"];
 
-if (!validarSolicitacaoAuthAdmin(req.body, assinatura)) {
+if (!(await validarSolicitacaoAuthAdmin(prisma, req.body, assinatura))) {
   return res.status(403).json({
     error: "Autenticação interna não autorizada."
   });
@@ -4434,7 +4520,7 @@ if (!validarSolicitacaoAuthAdmin(req.body, assinatura)) {
 // IKPAY - LOGIN ADMINISTRATIVO UNIFICADO
 // =============================================
 
-app.post("/login-adm-unificado", async (req, res) => {
+app.post("/login-adm-unificado", limitarLoginAdm, async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
 
   try {
@@ -4502,12 +4588,17 @@ app.post("/login-adm-unificado", async (req, res) => {
       });
     }
 
-    // Solicita os tokens das outras bases.
-    const [base2, base3] = await Promise.all([
-      autenticarPrincipalNaBase("base2"),
-      autenticarPrincipalNaBase("base3")
-    ]);
-
+    const [base2, base3] = await Promise.all(
+  administrador.tipo === "PRINCIPAL"
+    ? [
+        autenticarPrincipalNaBase("base2", administrador.id),
+        autenticarPrincipalNaBase("base3", administrador.id)
+      ]
+    : [
+        autenticarSecundarioNaBase("base2", administrador.email, senha),
+        autenticarSecundarioNaBase("base3", administrador.email, senha)
+      ]
+);
     // Gera o token da Base 1.
     const tokenBase1 = jwt.sign(
       {
@@ -4536,7 +4627,7 @@ app.post("/login-adm-unificado", async (req, res) => {
       name: administrador.nome,
       type: "pessoa",
       key: "ADMIN",
-      tipoAdministrador: "PRINCIPAL",
+      tipoAdministrador: administrador.tipo,
       lastLogin: ultimoAcesso,
       token: tokenBase1,
 
@@ -4565,8 +4656,8 @@ app.post("/login-adm-unificado", async (req, res) => {
 // =============================================
 
 //login ADM 
-app.post("/login-pessoa", async (req, res) => {
-  try {
+app.post("/login-pessoa", limitarLoginAdm, async
+         try {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
     const user = await prisma.pix_Pessoa.findUnique({
