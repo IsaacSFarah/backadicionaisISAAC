@@ -27,7 +27,12 @@ import {
 } from "./client-transfer";
 
 import {
-  identificarAdministrador
+  identificarAdministrador,
+  filtroClientesAdministrador,
+  podeAcessarCliente,
+  podeAcessarMaquina,
+  liberarClienteAdministrador,
+  removerClienteAdministrador
 } from "./admin-permissions";
 
 
@@ -4540,8 +4545,10 @@ app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
   try {
     const clientesComMaquinas = await prisma.pix_Cliente.findMany({
       where: {
-        pessoaId: req.userId,
-      },
+  ...(req.tipoAdministrador === "PRINCIPAL"
+    ? { pessoaId: req.userId }
+    : filtroClientesAdministrador(req.administrador))
+},
       select: {
   id: true,
   nome: true,
