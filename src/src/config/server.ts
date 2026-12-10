@@ -2921,8 +2921,8 @@ app.put('/recuperar-id-maquina/:id', verifyJwtPessoa, async (req, res) => {
 
 
 
-app.put("/maquina", verifyJwtAdmComPermissoes,
-        try {
+app.put("/maquina", verifyJwtAdmComPermissoes, async (req: any, res) => {
+  try {
     // Buscar a máquina pelo id e retornar o clienteId
     if (req.tipoAdministrador === "SECUNDARIO") {
   if (
@@ -3155,9 +3155,8 @@ app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
 
 
 //DELETAR MÁQUINA ADM
-//DELETAR MÁQUINA ADM
-app.delete("/maquina", verifyJwtAdmComPermissoes,
-           try {
+app.delete("/maquina", verifyJwtPessoa, async (req: any, res) => {
+  try {
 
     if (!req.body.id) {
       return res.status(500).json({
