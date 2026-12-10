@@ -26,6 +26,10 @@ import {
   enviarParaBase2
 } from "./client-transfer";
 
+import {
+  identificarAdministrador
+} from "./admin-permissions";
+
 
 // Configuração de variáveis de ambiente
 dotenv.config();
@@ -1196,24 +1200,76 @@ function verifyJWT2(req: any, res: Response, next: NextFunction): void {
  * Middleware para verificação de JWT de pessoa
  * Verifica se o token de pessoa é válido e adiciona o userId ao objeto de requisição
  */
-function verifyJwtPessoa(req: any, res: Response, next: NextFunction): void {
-  const token = req.headers['x-access-token'] as string;
-  if (!token) {
-    res.status(401).json({ error: 'Token não fornecido' });
+async function verifyJwtPessoa(
+  req: any,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+
+  const token = req.headers["x-access-token"];
+
+  if (typeof token !== "string" || !token) {
+    res.status(401).json({
+      error: "Token não fornecido."
+    });
     return;
   }
 
-  jwt.verify(token, SECRET_PESSOA as string, (err: any, decoded: any) => {
-    if (err) {
+  let decoded: any;
+
+  try {
+    decoded = jwt.verify(
+      token,
+      SECRET_PESSOA as string
+    );
+  } catch {
+    res.status(401).json({
+      error: "Token inválido ou expirado."
+    });
+    return;
+  }
+
+  try {
+
+    const administrador =
+      await identificarAdministrador(
+        prisma,
+        decoded.userId
+      );
+
+    if (!administrador) {
       res.status(401).json({
-        error: 'Token inválido ou expirado. Certifique-se de adicionar um parâmetro de cabeçalho chamado x-access-token com o token fornecido quando um email para redefinir a senha foi enviado.'
+        error: "Administrador não encontrado."
       });
       return;
     }
 
-    req.userId = decoded.userId;
+    // Bloqueio temporário até a conclusão
+    // das permissões por cliente.
+    if (administrador.tipo !== "PRINCIPAL") {
+      res.status(403).json({
+        error: "Acesso administrativo não autorizado."
+      });
+      return;
+    }
+
+    req.userId = administrador.id;
+    req.administrador = administrador;
+    req.tipoAdministrador = administrador.tipo;
+
     next();
-  });
+
+  } catch {
+
+    console.error(
+      "Erro ao verificar administrador."
+    );
+
+    res.status(503).json({
+      error: "Não foi possível verificar o acesso administrativo."
+    });
+
+  }
 }
 
 
