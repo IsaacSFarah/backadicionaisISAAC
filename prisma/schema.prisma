@@ -275,3 +275,12 @@ model AdminClientePermissao {
   @@index([clienteId])
   @@map("admin_cliente_permissoes")
 }
+
+model AdminAuthNonce {
+  nonce      String   @id
+  expiraEm   DateTime
+  criadoEm   DateTime @default(now())
+
+  @@index([expiraEm])
+  @@map("admin_auth_nonces")
+}
