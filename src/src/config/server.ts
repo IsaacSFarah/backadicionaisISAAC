@@ -2291,11 +2291,13 @@ app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) =
 
   try {
     const cliente = await prisma.pix_Cliente.findFirst({
-      where: {
-        id,
-        pessoaId: req.userId
-      }
-    });
+  where: {
+    id,
+    ...(req.tipoAdministrador === "PRINCIPAL"
+      ? { pessoaId: req.userId }
+      : filtroClientesAdministrador(req.administrador))
+  }
+});
 
     if (!cliente) {
       return res.status(404).json({
@@ -2313,11 +2315,13 @@ app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) =
     }
 
     const resultado = await prisma.pix_Cliente.updateMany({
-      where: {
-        id,
-        pessoaId: req.userId,
-        status: cliente.status
-      },
+  where: {
+    id,
+    ...(req.tipoAdministrador === "PRINCIPAL"
+      ? { pessoaId: req.userId }
+      : filtroClientesAdministrador(req.administrador)),
+    status: cliente.status
+  },
       data: {
         nome,
         mercadoPagoToken,
