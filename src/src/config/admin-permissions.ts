@@ -78,7 +78,7 @@ export async function verificarAdmPrincipal(
 // Cria o filtro de clientes autorizados
 export function filtroClientesAdministrador(
   administrador: AdministradorAutenticado
-): Prisma.Pix_ClienteWhereInput {
+): Pick<Prisma.Pix_ClienteWhereInput, "permissoesAdmin"> {
 
   if (administrador.tipo === "PRINCIPAL") {
     return {};
