@@ -6,6 +6,10 @@ import {
 
 import axios from "axios";
 
+const axiosAdminAuth = axios.create();
+
+delete axiosAdminAuth.defaults.headers.common["Authorization"];
+delete axiosAdminAuth.defaults.headers.common["authorization"];
 export type BaseAuthRemota = "base2" | "base3";
 
 const VALIDADE_SOLICITACAO = 30000;
@@ -236,8 +240,8 @@ export async function autenticarPrincipalNaBase(
   const assinatura = gerarAssinatura(solicitacao);
 
   try {
-    const resposta = await axios.post(
-      `${url}/internal/admin-auth/principal`,
+const resposta = await axiosAdminAuth.post(
+  `${url}/internal/admin-auth/principal`,
       solicitacao,
       {
         headers: {
@@ -276,6 +280,83 @@ export async function autenticarPrincipalNaBase(
   } catch {
     throw new Error(
       `Não foi possível autenticar o ADM principal na ${base}.`
+    );
+  }
+}
+
+// Autentica o ADM secundário em outra base.
+export async function autenticarSecundarioNaBase(
+  base: BaseAuthRemota,
+  email: string,
+  senha: string
+) {
+  if (obterBaseAuthAdmin() !== "base1") {
+    throw new Error(
+      "Somente a Base 1 pode iniciar esta autenticação."
+    );
+  }
+
+  if (base !== "base2" && base !== "base3") {
+    throw new Error("Base de destino inválida.");
+  }
+
+  if (
+    typeof email !== "string" ||
+    !email.trim() ||
+    typeof senha !== "string" ||
+    !senha ||
+    Buffer.byteLength(senha, "utf8") > 72
+  ) {
+    throw new Error("Credenciais inválidas.");
+  }
+
+  const url = obterUrlBaseAuthAdmin(base);
+
+  try {
+    const resposta = await axiosAdminAuth.post(
+      `${url}/login-pessoa`,
+      {
+        email: email.trim(),
+        senha
+      },
+      {
+        headers: {
+          "Content-Type": "application/json"
+        },
+        timeout: 10000,
+        maxRedirects: 0
+      }
+    );
+
+    const dados = resposta.data;
+
+    if (
+      !dados ||
+      dados.key !== "ADMIN" ||
+      dados.tipoAdministrador !== "SECUNDARIO" ||
+      typeof dados.email !== "string" ||
+      dados.email.trim().toLowerCase() !==
+        email.trim().toLowerCase() ||
+      typeof dados.id !== "string" ||
+      !dados.id ||
+      typeof dados.token !== "string" ||
+      !dados.token
+    ) {
+      throw new Error(
+        "Resposta de autenticação inválida."
+      );
+    }
+
+    return {
+      id: dados.id,
+      servidorId: base,
+      token: dados.token,
+      tipoAdministrador: "SECUNDARIO" as const
+    };
+
+  } catch {
+    throw new Error(
+      `Não foi possível autenticar o ADM secundário na ${base}.`
     );
   }
 }
