@@ -167,6 +167,29 @@ const PAGAMENTO_PENDENTE_TIMEOUT_SEGUNDOS = 40;
 // Configuração do Prisma
 const prisma = new PrismaClient();
 
+async function obterAdmPrincipal() {
+  const email = process.env.IKPAY_ADM_PRINCIPAL_EMAIL?.trim();
+
+  if (!email) {
+    throw new Error("ADM principal não configurado.");
+  }
+
+  const adm = await prisma.pix_Pessoa.findUnique({
+    where: { email },
+    select: {
+      id: true,
+      nome: true,
+      email: true
+    }
+  });
+
+  if (!adm) {
+    throw new Error("ADM principal não encontrado.");
+  }
+
+  return adm;
+}
+
 
 
 // Configuração de email
@@ -1898,11 +1921,7 @@ app.post("/new-cliente", async (req: any, res) => {
     const senhaHash = await bcrypt.hash(senha, salt);
 
     // Buscar o ADM do banco de dados atual
-const adm = await prisma.pix_Pessoa.findFirst({
-  select: {
-    id: true,
-  },
-});
+const adm = await obterAdmPrincipal();
 
 if (!adm) {
   return res.status(500).json({
@@ -4566,18 +4585,9 @@ app.post("/internal/client-transfer/receive", async (req, res) => {
       });
     }
 
-    const administradores = await prisma.pix_Pessoa.findMany({
-      select: { id: true },
-      take: 2
-    });
+    const admPrincipal = await obterAdmPrincipal();
 
-    if (administradores.length !== 1) {
-      return res.status(409).json({
-        error: "Administrador de destino não identificado."
-      });
-    }
-
-    const pessoaId = administradores[0].id;
+const pessoaId = admPrincipal.id;
 
     const existente = await prisma.pix_Cliente.findUnique({
       where: {
