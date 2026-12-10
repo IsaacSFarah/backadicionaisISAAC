@@ -36,6 +36,12 @@ import {
   removerClienteAdministrador
 } from "./admin-permissions";
 
+import {
+  obterBaseAuthAdmin,
+  obterChaveAuthAdmin,
+  validarChaveAuthAdmin
+} from "./admin-auth";
+
 
 // Configuração de variáveis de ambiente
 dotenv.config();
@@ -4271,6 +4277,81 @@ app.delete("/admin/administradores/:id/clientes/:clienteId", verifyJwtPessoa, as
 // FIM DO GERENCIAMENTO DE ADMINISTRADORES
 // =============================================
 
+
+// =============================================
+// IKPAY - AUTENTICAÇÃO INTERNA DO ADM PRINCIPAL
+// =============================================
+
+app.post("/internal/admin-auth/principal", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
+    const chave = req.headers["x-ikpay-admin-auth-secret"];
+
+    if (!validarChaveAuthAdmin(chave)) {
+      return res.status(403).json({
+        error: "Autenticação interna não autorizada."
+      });
+    }
+
+    const baseAtual = obterBaseAuthAdmin();
+
+    if (baseAtual !== "base2" && baseAtual !== "base3") {
+      return res.status(403).json({
+        error: "Base não autorizada para esta operação."
+      });
+    }
+
+    if (req.body?.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Tipo de administrador não autorizado."
+      });
+    }
+
+    const admPrincipal = await obterAdmPrincipal();
+
+    const administrador = await identificarAdministrador(
+      prisma,
+      admPrincipal.id
+    );
+
+    if (!administrador || administrador.tipo !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Administrador principal não autorizado."
+      });
+    }
+
+    const token = jwt.sign(
+      {
+        userId: administrador.id
+      },
+      SECRET_PESSOA as string,
+      {
+        expiresIn: 3600
+      }
+    );
+
+    return res.json({
+      id: administrador.id,
+      email: administrador.email,
+      name: administrador.nome,
+      type: "pessoa",
+      key: "ADMIN",
+      tipoAdministrador: "PRINCIPAL",
+      servidorId: baseAtual,
+      token
+    });
+
+  } catch {
+    return res.status(503).json({
+      error: "Não foi possível realizar a autenticação interna."
+    });
+  }
+});
+
+// =============================================
+// FIM DA AUTENTICAÇÃO INTERNA DO ADM PRINCIPAL
+// =============================================
 
 //login ADM 
 app.post("/login-pessoa", async (req, res) => {
