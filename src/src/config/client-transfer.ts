@@ -6,9 +6,13 @@ import { Request } from "express";
 export function obterBaseAtual(): string {
   const base = process.env.IKPAY_BASE_ID;
 
-  if (base !== "base1" && base !== "base2") {
-    throw new Error("Servidor não identificado.");
-  }
+  if (
+  base !== "base1" &&
+  base !== "base2" &&
+  base !== "base3"
+) {
+  throw new Error("Servidor não identificado.");
+}
 
   return base;
 }

@@ -26,6 +26,23 @@ import {
   enviarParaBase2
 } from "./client-transfer";
 
+import {
+  identificarAdministrador,
+  filtroClientesAdministrador,
+  podeAcessarCliente,
+  podeAcessarMaquina,
+  obterClientesAutorizados,
+  liberarClienteAdministrador,
+  removerClienteAdministrador
+} from "./admin-permissions";
+
+import {
+  obterBaseAuthAdmin,
+  validarSolicitacaoAuthAdmin,
+  autenticarPrincipalNaBase,
+  autenticarSecundarioNaBase
+} from "./admin-auth";
+
 
 // Configuração de variáveis de ambiente
 dotenv.config();
@@ -166,6 +183,29 @@ const PAGAMENTO_PENDENTE_TIMEOUT_SEGUNDOS = 40;
 
 // Configuração do Prisma
 const prisma = new PrismaClient();
+
+async function obterAdmPrincipal() {
+  const email = process.env.IKPAY_ADM_PRINCIPAL_EMAIL?.trim();
+
+  if (!email) {
+    throw new Error("ADM principal não configurado.");
+  }
+
+  const adm = await prisma.pix_Pessoa.findUnique({
+    where: { email },
+    select: {
+      id: true,
+      nome: true,
+      email: true
+    }
+  });
+
+  if (!adm) {
+    throw new Error("ADM principal não encontrado.");
+  }
+
+  return adm;
+}
 
 
 
@@ -308,6 +348,87 @@ let valordoPixPlaquinhaPixMP: number | null = null;
 
 // Inicialização do Express
 const app = express();
+
+const tentativasLoginAdm = new Map<
+  string,
+  { quantidade: number; expiraEm: number }
+>();
+
+const LIMITE_TENTATIVAS_LOGIN_ADM = 10;
+const JANELA_LOGIN_ADM_MS = 15 * 60 * 1000;
+const LIMITE_REGISTROS_LOGIN_ADM = 10000;
+
+function limitarLoginAdm(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const agora = Date.now();
+
+  for (const [chave, registro] of tentativasLoginAdm) {
+    if (registro.expiraEm <= agora) {
+      tentativasLoginAdm.delete(chave);
+    }
+  }
+
+  const email = req.body?.email;
+
+  if (
+    typeof email !== "string" ||
+    !email.trim() ||
+    email.length > 254
+  ) {
+    res.status(400).json({
+      error: "Credenciais inválidas."
+    });
+    return;
+  }
+
+  const chave = email.trim().toLowerCase();
+
+  let registro = tentativasLoginAdm.get(chave);
+
+  if (!registro) {
+    if (
+      tentativasLoginAdm.size >=
+      LIMITE_REGISTROS_LOGIN_ADM
+    ) {
+      res.status(429).json({
+        error: "Muitas solicitações. Tente novamente mais tarde."
+      });
+      return;
+    }
+
+    registro = {
+      quantidade: 0,
+      expiraEm: agora + JANELA_LOGIN_ADM_MS
+    };
+
+    tentativasLoginAdm.set(chave, registro);
+  }
+
+  if (
+    registro.quantidade >=
+    LIMITE_TENTATIVAS_LOGIN_ADM
+  ) {
+    res.setHeader(
+      "Retry-After",
+      String(
+        Math.ceil((registro.expiraEm - agora) / 1000)
+      )
+    );
+
+    res.status(429).json({
+      error: "Muitas tentativas de login. Tente novamente mais tarde."
+    });
+    return;
+  }
+
+  registro.quantidade++;
+
+  next();
+}
+
 const httpServer = createServer(app);
 
 const processandoWebhooks = new Set<string>();
@@ -1173,24 +1294,151 @@ function verifyJWT2(req: any, res: Response, next: NextFunction): void {
  * Middleware para verificação de JWT de pessoa
  * Verifica se o token de pessoa é válido e adiciona o userId ao objeto de requisição
  */
-function verifyJwtPessoa(req: any, res: Response, next: NextFunction): void {
-  const token = req.headers['x-access-token'] as string;
-  if (!token) {
-    res.status(401).json({ error: 'Token não fornecido' });
+async function verifyJwtPessoa(
+  req: any,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+
+  const token = req.headers["x-access-token"];
+
+  if (typeof token !== "string" || !token) {
+    res.status(401).json({
+      error: "Token não fornecido."
+    });
     return;
   }
 
-  jwt.verify(token, SECRET_PESSOA as string, (err: any, decoded: any) => {
-    if (err) {
+  let decoded: any;
+
+  try {
+    decoded = jwt.verify(
+      token,
+      SECRET_PESSOA as string
+    );
+  } catch {
+    res.status(401).json({
+      error: "Token inválido ou expirado."
+    });
+    return;
+  }
+
+  try {
+    const administrador =
+      await identificarAdministrador(
+        prisma,
+        decoded?.userId
+      );
+
+    if (!administrador) {
       res.status(401).json({
-        error: 'Token inválido ou expirado. Certifique-se de adicionar um parâmetro de cabeçalho chamado x-access-token com o token fornecido quando um email para redefinir a senha foi enviado.'
+        error: "Administrador não encontrado."
       });
       return;
     }
 
-    req.userId = decoded.userId;
-    next();
-  });
+    if (administrador.tipo !== "PRINCIPAL") {
+      res.status(403).json({
+        error: "Acesso administrativo não autorizado."
+      });
+      return;
+    }
+
+    req.userId = administrador.id;
+    req.administrador = administrador;
+    req.tipoAdministrador = administrador.tipo;
+
+  } catch {
+    console.error(
+      "Erro ao verificar administrador."
+    );
+
+    res.status(503).json({
+      error: "Não foi possível verificar o acesso administrativo."
+    });
+    return;
+  }
+
+  next();
+}
+
+
+async function verifyJwtAdmComPermissoes(
+  req: any,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+
+  const token = req.headers["x-access-token"];
+
+  if (typeof token !== "string" || !token) {
+    res.status(401).json({
+      error: "Token não fornecido."
+    });
+    return;
+  }
+
+  let decoded: any;
+
+  try {
+    decoded = jwt.verify(
+      token,
+      SECRET_PESSOA as string
+    );
+  } catch {
+    res.status(401).json({
+      error: "Token inválido ou expirado."
+    });
+    return;
+  }
+
+  try {
+    const administrador =
+      await identificarAdministrador(
+        prisma,
+        decoded?.userId
+      );
+
+    if (!administrador) {
+      res.status(401).json({
+        error: "Administrador não encontrado."
+      });
+      return;
+    }
+
+    if (
+      administrador.tipo !== "PRINCIPAL" &&
+      administrador.tipo !== "SECUNDARIO"
+    ) {
+      res.status(403).json({
+        error: "Acesso administrativo não autorizado."
+      });
+      return;
+    }
+
+    // Bloqueio de segurança do ADM secundário.
+    if (
+      administrador.tipo === "SECUNDARIO" &&
+      process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
+    ) {
+      res.status(403).json({
+        error: "Acesso administrativo ainda não habilitado."
+      });
+      return;
+    }
+
+    req.userId = administrador.id;
+    req.administrador = administrador;
+    req.tipoAdministrador = administrador.tipo;
+
+  } catch {
+    res.status(503).json({
+      error: "Não foi possível verificar o acesso administrativo."
+    });
+    return;
+  }
+
+  next();
 }
 
 
@@ -1898,11 +2146,7 @@ app.post("/new-cliente", async (req: any, res) => {
     const senhaHash = await bcrypt.hash(senha, salt);
 
     // Buscar o ADM do banco de dados atual
-const adm = await prisma.pix_Pessoa.findFirst({
-  select: {
-    id: true,
-  },
-});
+const adm = await obterAdmPrincipal();
 
 if (!adm) {
   return res.status(500).json({
@@ -1982,17 +2226,19 @@ app.post("/cliente", verifyJwtPessoa, async (req: any, res) => {
   }
 });
 
-app.put("/cliente", verifyJwtPessoa, async (req: any, res) => {
-
+app.put("/cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
 
     req.body.pessoaId = req.userId;
 
     var clienteAtualizado = await prisma.pix_Cliente.update({
-      where: {
-        id: req.body.id,
-      },
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : {})
+  },
       data:
       {
         nome: req.body.nome,
@@ -2197,8 +2443,7 @@ app.post("/funcionario", verifyJWT, async (req: any, res) => {
 
 
 
-app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) => {
-  const { id } = req.params;
+app.put('/alterar-cliente-adm-new/:id', verifyJwtAdmComPermissoes, async (req: any, res) => {  const { id } = req.params;
 
   const {
     nome,
@@ -2211,11 +2456,13 @@ app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) =
 
   try {
     const cliente = await prisma.pix_Cliente.findFirst({
-      where: {
-        id,
-        pessoaId: req.userId
-      }
-    });
+  where: {
+    id,
+    ...(req.tipoAdministrador === "PRINCIPAL"
+      ? { pessoaId: req.userId }
+      : filtroClientesAdministrador(req.administrador))
+  }
+});
 
     if (!cliente) {
       return res.status(404).json({
@@ -2233,11 +2480,13 @@ app.put('/alterar-cliente-adm-new/:id', verifyJwtPessoa, async (req: any, res) =
     }
 
     const resultado = await prisma.pix_Cliente.updateMany({
-      where: {
-        id,
-        pessoaId: req.userId,
-        status: cliente.status
-      },
+  where: {
+    id,
+    ...(req.tipoAdministrador === "PRINCIPAL"
+      ? { pessoaId: req.userId }
+      : filtroClientesAdministrador(req.administrador)),
+    status: cliente.status
+  },
       data: {
         nome,
         mercadoPagoToken,
@@ -2452,9 +2701,45 @@ app.post("/cliente-trocar-senha-himself", verifyJWT, async (req: any, res) => {
 // });
 
 //cadastrar nova máquina adm
-app.post("/maquina", verifyJwtPessoa, async (req: any, res) => {
+app.post("/maquina", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     req.body.pessoaId = req.userId;
+
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+      if (
+        typeof req.body.clienteId !== "string" ||
+        !req.body.clienteId.trim()
+      ) {
+        return res.status(400).json({
+          error: "Cliente inválido."
+        });
+      }
+
+      const clienteAutorizado = await prisma.pix_Cliente.findFirst({
+        where: {
+          id: req.body.clienteId,
+          ...filtroClientesAdministrador(req.administrador)
+        },
+        select: {
+          id: true,
+          pessoaId: true
+        }
+      });
+
+      if (!clienteAutorizado) {
+        return res.status(403).json({
+          error: "Acesso a este cliente não autorizado."
+        });
+      }
+
+      req.body.clienteId = clienteAutorizado.id;
+      req.body.pessoaId = clienteAutorizado.pessoaId;
+
+      // Impede alterações de vínculos por relações aninhadas.
+      delete req.body.cliente;
+      delete req.body.pessoa;
+    }
 
     // Inicializa as condições com nome e clienteId, que são obrigatórios
     const condicoes: any[] = [
@@ -2499,8 +2784,29 @@ app.post("/maquina", verifyJwtPessoa, async (req: any, res) => {
       });
     }
 
-    // Cria a nova máquina, caso não haja conflitos
-    const maquina = await prisma.pix_Maquina.create({ data: req.body });
+    // Cria a nova máquina, caso não haja conflitos.
+const dadosMaquina =
+  req.tipoAdministrador === "SECUNDARIO"
+    ? {
+        nome: req.body.nome,
+        descricao: req.body.descricao,
+        clienteId: req.body.clienteId,
+        pessoaId: req.body.pessoaId,
+        store_id: req.body.store_id,
+        maquininha_serial: req.body.maquininha_serial,
+        estoque: req.body.estoque,
+        valorDoPulso: req.body.valorDoPulso,
+        valorDoPix: "0",
+        bonusAtivo: req.body.bonusAtivo,
+        bonusRegras: req.body.bonusRegras,
+        bonusMetodos: req.body.bonusMetodos,
+        bloqueadaMensalidade: req.body.bloqueadaMensalidade
+      }
+    : req.body;
+
+const maquina = await prisma.pix_Maquina.create({
+  data: dadosMaquina
+});
 
     return res.json(maquina);
   } catch (err: any) {
@@ -2613,70 +2919,35 @@ app.put('/recuperar-id-maquina/:id', verifyJwtPessoa, async (req, res) => {
   }
 });
 
-//alterar máquina
-// app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
-//   try {
-//     // Verifique se já existe uma máquina com o mesmo nome, store_id ou maquininha_serial para este cliente, mas exclua a máquina atual
-//     const maquinaExistente = await prisma.pix_Maquina.findFirst({
-//       where: {
-//         AND: [
-//           { clienteId: req.body.clienteId }, // Filtra pelo cliente
-//           {
-//             OR: [
-//               { nome: req.body.nome },
-//               { store_id: req.body.store_id },
-//               { maquininha_serial: req.body.maquininha_serial }
-//             ]
-//           },
-//           { NOT: { id: req.body.id } } // Exclui a máquina atual da verificação
-//         ]
-//       },
-//       select: {
-//         id: true,
-//         nome: true,
-//         store_id: true,
-//         maquininha_serial: true
-//       }
-//     });
 
-//     if (maquinaExistente) {
-//       return res.status(400).json({
-//         error: `Já existe uma máquina com o nome (${maquinaExistente.nome}), store_id (${maquinaExistente.store_id}) ou maquininha_serial (${maquinaExistente.maquininha_serial}) para este cliente.`
-//       });
-//     }
 
-//     // Se não houver conflitos, atualiza a máquina
-//     const maquinaAtualizada = await prisma.pix_Maquina.update({
-//       where: {
-//         id: req.body.id,
-//       },
-//       data: {
-//         nome: req.body.nome,
-//         descricao: req.body.descricao,
-//         store_id: req.body.store_id,
-//         maquininha_serial: req.body.maquininha_serial,
-//         valorDoPulso: req.body.valorDoPulso,
-//         estoque: req.body.estoque
-//         // Adicione outros campos conforme necessário
-//       },
-//     });
-
-//     console.log('Máquina atualizada com sucesso:', maquinaAtualizada);
-
-//     return res.status(200).json(maquinaAtualizada);
-//   } catch (err: any) {
-//     console.log(err);
-//     return res.status(500).json({ error: `Erro ao atualizar a máquina: ${err.message}` });
-//   }
-// });
-
-app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
+app.put("/maquina", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     // Buscar a máquina pelo id e retornar o clienteId
-    const maquina = await prisma.pix_Maquina.findFirst({
-      where: { id: req.body.id },
-      select: { clienteId: true }
+    if (req.tipoAdministrador === "SECUNDARIO") {
+  if (
+    typeof req.body.id !== "string" ||
+    !req.body.id.trim()
+  ) {
+    return res.status(400).json({
+      error: "ID da máquina inválido."
     });
+  }
+}
+
+const maquina = await prisma.pix_Maquina.findFirst({
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  select: { clienteId: true }
+});
 
     if (!maquina) {
       return res.status(404).json({
@@ -2751,9 +3022,18 @@ app.put("/maquina", verifyJwtPessoa, async (req: any, res) => {
     }
 
     const maquinaAtualizada = await prisma.pix_Maquina.update({
-      where: { id: req.body.id },
-      data: dataUpdate1,
-    });
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  data: dataUpdate1,
+});
 
     console.log(
       "Máquina atualizada com sucesso:",
@@ -2872,92 +3152,94 @@ app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
 });
 
 
-// //alterar máquina CLIENTE
-// app.put("/maquina-cliente", verifyJWT, async (req: any, res) => {
-//   try {
-//     // Verifique se já existe uma máquina com o mesmo nome, store_id ou maquininha_serial para este cliente, mas exclua a máquina atual
-//     const maquinaExistente = await prisma.pix_Maquina.findFirst({
-//       where: {
-//         AND: [
-//           { clienteId: req.body.clienteId }, // Filtra pelo cliente
-//           {
-//             OR: [
-//               { nome: req.body.nome },
-//               { store_id: req.body.store_id },
-//               { maquininha_serial: req.body.maquininha_serial }
-//             ]
-//           },
-//           { NOT: { id: req.body.id } } // Exclui a máquina atual da verificação
-//         ]
-//       },
-//       select: {
-//         id: true,
-//         nome: true,
-//         store_id: true,
-//         maquininha_serial: true
-//       }
-//     });
 
-//     if (maquinaExistente) {
-//       return res.status(400).json({
-//         error: `Já existe uma máquina com o nome (${maquinaExistente.nome}), store_id (${maquinaExistente.store_id}) ou maquininha_serial (${maquinaExistente.maquininha_serial}) para este cliente.`
-//       });
-//     }
-
-//     // Se não houver conflitos, atualiza a máquina
-//     const maquinaAtualizada = await prisma.pix_Maquina.update({
-//       where: {
-//         id: req.body.id,
-//       },
-//       data: {
-//         nome: req.body.nome,
-//         descricao: req.body.descricao,
-//         store_id: req.body.store_id,
-//         valorDoPulso: req.body.valorDoPulso,
-//         estoque: req.body.estoque
-//         // Adicione outros campos conforme necessário
-//       },
-//     });
-
-//     console.log('Máquina atualizada com sucesso:', maquinaAtualizada);
-
-//     return res.status(200).json(maquinaAtualizada);
-//   } catch (err: any) {
-//     console.log(err);
-//     return res.status(500).json({ error: `Erro ao atualizar a máquina: ${err.message}` });
-//   }
-// });
 
 //DELETAR MÁQUINA ADM
 app.delete("/maquina", verifyJwtPessoa, async (req: any, res) => {
   try {
 
     if (!req.body.id) {
-      return res.status(500).json({ error: `>>:informe o id da máquina que deseja deletar` });
+      return res.status(500).json({
+        error: `>>:informe o id da máquina que deseja deletar`
+      });
     }
 
-    const deletedPagamento = await prisma.pix_Pagamento.deleteMany({
-      where: {
-        maquinaId: req.body.id,
-      },
-    });
+    if (req.tipoAdministrador === "SECUNDARIO") {
 
-    const deletedMaquina = await prisma.pix_Maquina.delete({
-      where: {
-        id: req.body.id,
-      },
+      if (
+        typeof req.body.id !== "string" ||
+        !req.body.id.trim()
+      ) {
+        return res.status(400).json({
+          error: "ID da máquina inválido."
+        });
+      }
+
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        req.body.id
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
+    }
+
+    const deletedMaquina = await prisma.$transaction(async (tx) => {
+
+      await tx.pix_Pagamento.deleteMany({
+        where: {
+          maquinaId: req.body.id,
+          ...(req.tipoAdministrador === "SECUNDARIO"
+            ? {
+                maquina: {
+                  cliente: filtroClientesAdministrador(
+                    req.administrador
+                  )
+                }
+              }
+            : {})
+        },
+      });
+
+      return await tx.pix_Maquina.delete({
+        where: {
+          id: req.body.id,
+          ...(req.tipoAdministrador === "SECUNDARIO"
+            ? {
+                cliente: filtroClientesAdministrador(
+                  req.administrador
+                )
+              }
+            : {})
+        },
+      });
+
     });
 
     if (deletedMaquina) {
-      console.log('Máquina removida com sucesso:', deletedMaquina.nome);
-      return res.status(200).json(`Máquina: ${deletedMaquina.nome} removida.`);
+      console.log(
+        'Máquina removida com sucesso:',
+        deletedMaquina.nome
+      );
+
+      return res.status(200).json(
+        `Máquina: ${deletedMaquina.nome} removida.`
+      );
     } else {
-      return res.status(200).json(`Máquina não encontrada.`);
+      return res.status(200).json(
+        `Máquina não encontrada.`
+      );
     }
 
   } catch (err: any) {
     console.log(err);
-    return res.status(500).json({ error: `>>:${err.message}` });
+    return res.status(500).json({
+      error: `>>:${err.message}`
+    });
   }
 });
 
@@ -3448,18 +3730,48 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
 
 
 //SIMULA UM CRÉDITO REMOTO ADM
-app.post("/credito-remoto", verifyJwtPessoa, async (req: any, res) => {
-
+app.post("/credito-remoto", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
-    const maquina = await prisma.pix_Maquina.findUnique({
-      where: {
-        id: req.body.id,
-      },
-      include: {
-        cliente: true,
-      },
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+  if (
+    typeof req.body.id !== "string" ||
+    !req.body.id.trim()
+  ) {
+    return res.status(400).json({
+      retorno: "ID DA MÁQUINA INVÁLIDO"
     });
+  }
+
+  const autorizado = await podeAcessarMaquina(
+    prisma,
+    req.userId,
+    req.body.id
+  );
+
+  if (!autorizado) {
+    return res.status(403).json({
+      retorno: "ACESSO A ESTA MÁQUINA NÃO AUTORIZADO"
+    });
+  }
+}
+
+const maquina = await prisma.pix_Maquina.findUnique({
+  where: {
+    id: req.body.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  include: {
+    cliente: true,
+  },
+});
 
     // ==============================
     // VERIFICA SE A MÁQUINA EXISTE
@@ -3544,15 +3856,22 @@ app.post("/credito-remoto", verifyJwtPessoa, async (req: any, res) => {
     // GRAVA O CRÉDITO NA MÁQUINA
     // ==============================
     await prisma.pix_Maquina.update({
-      where: {
-        id: maquina.id
-      },
-      data: {
-        valorDoPix: valorCredito,
-        metodoPagamento: "REMOTO",
-        ultimoPagamentoRecebido: new Date()
-      }
-    });
+  where: {
+    id: maquina.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
+  data: {
+    valorDoPix: valorCredito,
+    metodoPagamento: "REMOTO",
+    ultimoPagamentoRecebido: new Date()
+  }
+});
 
     console.log(`
 ========================================
@@ -3806,8 +4125,535 @@ app.post("/credito-remoto-cliente", verifyJWT, async (req: any, res) => {
 });
 
 
+// =============================================
+// IKPAY - GERENCIAMENTO DE ADMINISTRADORES
+// Exclusivo do ADM principal
+// =============================================
+
+// Listar administradores
+app.get("/admin/administradores", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (req.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso exclusivo do administrador principal."
+      });
+    }
+
+    const administradores = await prisma.pix_Pessoa.findMany({
+      select: {
+        id: true,
+        nome: true,
+        email: true,
+        dataInclusao: true,
+        ultimoAcesso: true
+      },
+      orderBy: {
+        nome: "asc"
+      }
+    });
+
+    return res.json(
+      administradores.map(administrador => ({
+        ...administrador,
+        tipoAdministrador:
+          administrador.id === req.userId
+            ? "PRINCIPAL"
+            : "SECUNDARIO"
+      }))
+    );
+
+  } catch {
+    return res.status(500).json({
+      error: "Erro ao listar administradores."
+    });
+  }
+});
+
+
+// Cadastrar administrador secundário
+app.post("/admin/administradores", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (req.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso exclusivo do administrador principal."
+      });
+    }
+
+    const { nome, email, senha } = req.body;
+
+    if (
+      typeof nome !== "string" ||
+      !nome.trim() ||
+      typeof email !== "string" ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
+      typeof senha !== "string" ||
+      senha.length < 8 ||
+      Buffer.byteLength(senha, "utf8") > 72
+    ) {
+      return res.status(400).json({
+        error: "Informe nome, e-mail válido e senha de pelo menos 8 caracteres e até 72 bytes."
+      });
+    }
+
+    const emailNormalizado = email.trim().toLowerCase();
+
+    const existente = await prisma.pix_Pessoa.findFirst({
+      where: {
+        email: {
+          equals: emailNormalizado,
+          mode: "insensitive"
+        }
+      },
+      select: {
+        id: true
+      }
+    });
+
+    if (existente) {
+      return res.status(409).json({
+        error: "Já existe um administrador com este e-mail."
+      });
+    }
+
+    const senhaHash = await bcrypt.hash(senha, SALT_ROUNDS);
+
+    const administrador = await prisma.pix_Pessoa.create({
+      data: {
+        nome: nome.trim(),
+        email: emailNormalizado,
+        senha: senhaHash
+      },
+      select: {
+        id: true,
+        nome: true,
+        email: true,
+        dataInclusao: true
+      }
+    });
+
+    return res.status(201).json({
+      ...administrador,
+      tipoAdministrador: "SECUNDARIO"
+    });
+
+  } catch (erro: any) {
+    if (erro?.code === "P2002") {
+      return res.status(409).json({
+        error: "E-mail já cadastrado."
+      });
+    }
+
+    return res.status(500).json({
+      error: "Erro ao cadastrar administrador."
+    });
+  }
+});
+
+
+// Listar clientes e permissões do administrador
+app.get("/admin/administradores/:id/clientes", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (req.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso exclusivo do administrador principal."
+      });
+    }
+
+    const administrador = await identificarAdministrador(
+      prisma,
+      req.params.id
+    );
+
+    if (!administrador || administrador.tipo !== "SECUNDARIO") {
+      return res.status(404).json({
+        error: "Administrador secundário não encontrado."
+      });
+    }
+
+    const clientes = await prisma.pix_Cliente.findMany({
+      select: {
+        id: true,
+        nome: true,
+        email: true,
+        ativo: true,
+        status: true,
+        permissoesAdmin: {
+          where: {
+            adminId: administrador.id
+          },
+          select: {
+            adminId: true
+          }
+        }
+      },
+      orderBy: {
+        nome: "asc"
+      }
+    });
+
+    return res.json({
+      administrador,
+      servidorId: obterBaseAtual(),
+      clientes: clientes.map(cliente => ({
+        id: cliente.id,
+        nome: cliente.nome,
+        email: cliente.email,
+        ativo: cliente.ativo,
+        status: cliente.status,
+        autorizado: cliente.permissoesAdmin.length > 0
+      }))
+    });
+
+  } catch {
+    return res.status(500).json({
+      error: "Erro ao consultar permissões."
+    });
+  }
+});
+
+
+// Liberar acesso a um cliente
+app.post("/admin/administradores/:id/clientes", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (req.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso exclusivo do administrador principal."
+      });
+    }
+
+    const administradorId = req.params.id;
+    const { clienteId } = req.body;
+
+    if (
+      typeof clienteId !== "string" ||
+      !clienteId.trim()
+    ) {
+      return res.status(400).json({
+        error: "Cliente inválido."
+      });
+    }
+
+    const administrador = await identificarAdministrador(
+      prisma,
+      administradorId
+    );
+
+    if (!administrador || administrador.tipo !== "SECUNDARIO") {
+      return res.status(404).json({
+        error: "Administrador secundário não encontrado."
+      });
+    }
+
+    const cliente = await prisma.pix_Cliente.findUnique({
+      where: {
+        id: clienteId
+      },
+      select: {
+        id: true
+      }
+    });
+
+    if (!cliente) {
+      return res.status(404).json({
+        error: "Cliente não encontrado."
+      });
+    }
+
+    await liberarClienteAdministrador(
+      prisma,
+      req.userId,
+      administradorId,
+      clienteId
+    );
+
+    return res.json({
+      sucesso: true,
+      administradorId,
+      clienteId,
+      autorizado: true
+    });
+
+  } catch {
+    return res.status(500).json({
+      error: "Erro ao liberar acesso ao cliente."
+    });
+  }
+});
+
+
+// Remover acesso a um cliente
+app.delete("/admin/administradores/:id/clientes/:clienteId", verifyJwtPessoa, async (req: any, res) => {
+  try {
+    if (req.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Acesso exclusivo do administrador principal."
+      });
+    }
+
+    const administradorId = req.params.id;
+    const clienteId = req.params.clienteId;
+
+    const administrador = await identificarAdministrador(
+      prisma,
+      administradorId
+    );
+
+    if (!administrador || administrador.tipo !== "SECUNDARIO") {
+      return res.status(404).json({
+        error: "Administrador secundário não encontrado."
+      });
+    }
+
+    await removerClienteAdministrador(
+      prisma,
+      req.userId,
+      administradorId,
+      clienteId
+    );
+
+    return res.json({
+      sucesso: true,
+      administradorId,
+      clienteId,
+      autorizado: false
+    });
+
+  } catch {
+    return res.status(500).json({
+      error: "Erro ao remover acesso ao cliente."
+    });
+  }
+});
+
+
+// =============================================
+// FIM DO GERENCIAMENTO DE ADMINISTRADORES
+// =============================================
+
+
+// =============================================
+// IKPAY - AUTENTICAÇÃO INTERNA DO ADM PRINCIPAL
+// =============================================
+
+app.post("/internal/admin-auth/principal", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
+   const assinatura =
+  req.headers["x-ikpay-admin-auth-signature"];
+
+if (!(await validarSolicitacaoAuthAdmin(prisma, req.body, assinatura))) {
+  return res.status(403).json({
+    error: "Autenticação interna não autorizada."
+  });
+}
+
+    const baseAtual = obterBaseAuthAdmin();
+
+    if (baseAtual !== "base2" && baseAtual !== "base3") {
+      return res.status(403).json({
+        error: "Base não autorizada para esta operação."
+      });
+    }
+
+    if (req.body?.tipoAdministrador !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Tipo de administrador não autorizado."
+      });
+    }
+
+    const admPrincipal = await obterAdmPrincipal();
+
+    const administrador = await identificarAdministrador(
+      prisma,
+      admPrincipal.id
+    );
+
+    if (!administrador || administrador.tipo !== "PRINCIPAL") {
+      return res.status(403).json({
+        error: "Administrador principal não autorizado."
+      });
+    }
+
+    const token = jwt.sign(
+      {
+        userId: administrador.id
+      },
+      SECRET_PESSOA as string,
+      {
+        expiresIn: 3600
+      }
+    );
+
+    return res.json({
+      id: administrador.id,
+      email: administrador.email,
+      name: administrador.nome,
+      type: "pessoa",
+      key: "ADMIN",
+      tipoAdministrador: "PRINCIPAL",
+      servidorId: baseAtual,
+      token
+    });
+
+  } catch {
+    return res.status(503).json({
+      error: "Não foi possível realizar a autenticação interna."
+    });
+  }
+});
+
+// =============================================
+// FIM DA AUTENTICAÇÃO INTERNA DO ADM PRINCIPAL
+// =============================================
+
+// =============================================
+// IKPAY - LOGIN ADMINISTRATIVO UNIFICADO
+// =============================================
+
+app.post("/login-adm-unificado", limitarLoginAdm, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
+  try {
+    // Somente a Base 1 pode iniciar o login unificado.
+    if (obterBaseAuthAdmin() !== "base1") {
+      return res.status(403).json({
+        error: "Base não autorizada."
+      });
+    }
+
+    const { email, senha } = req.body || {};
+
+    if (
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof senha !== "string" ||
+      !senha ||
+      Buffer.byteLength(senha, "utf8") > 72
+    ) {
+      return res.status(400).json({
+        error: "Credenciais inválidas."
+      });
+    }
+
+    // Autentica o administrador na Base 1.
+    const usuario = await prisma.pix_Pessoa.findUnique({
+      where: {
+        email: email.trim()
+      }
+    });
+
+    if (!usuario) {
+      return res.status(403).json({
+        error: "E-mail ou senha inválidos."
+      });
+    }
+
+    const senhaValida = await bcrypt.compare(
+      senha,
+      usuario.senha
+    );
+
+    if (!senhaValida) {
+      return res.status(403).json({
+        error: "E-mail ou senha inválidos."
+      });
+    }
+
+    // Identifica o tipo de administrador.
+    const administrador = await identificarAdministrador(
+      prisma,
+      usuario.id
+    );
+
+    if (!administrador) {
+      return res.status(403).json({
+        error: "Administrador não autorizado."
+      });
+    }
+
+    // Bloqueio de segurança do ADM secundário.
+if (
+  administrador.tipo === "SECUNDARIO" &&
+  process.env.IKPAY_ADM_SECUNDARIO_HABILITADO !== "true"
+) {
+  return res.status(403).json({
+    error: "Acesso administrativo ainda não habilitado."
+  });
+}
+
+    const [base2, base3] = await Promise.all(
+  administrador.tipo === "PRINCIPAL"
+    ? [
+        autenticarPrincipalNaBase("base2", administrador.id),
+        autenticarPrincipalNaBase("base3", administrador.id)
+      ]
+    : [
+        autenticarSecundarioNaBase("base2", administrador.email, senha),
+        autenticarSecundarioNaBase("base3", administrador.email, senha)
+      ]
+);
+    // Gera o token da Base 1.
+    const tokenBase1 = jwt.sign(
+      {
+        userId: administrador.id
+      },
+      SECRET_PESSOA as string,
+      {
+        expiresIn: 3600
+      }
+    );
+
+    const ultimoAcesso = new Date();
+
+    await prisma.pix_Pessoa.update({
+      where: {
+        id: administrador.id
+      },
+      data: {
+        ultimoAcesso
+      }
+    });
+
+    return res.json({
+      id: administrador.id,
+      email: administrador.email,
+      name: administrador.nome,
+      type: "pessoa",
+      key: "ADMIN",
+      tipoAdministrador: administrador.tipo,
+      lastLogin: ultimoAcesso,
+      token: tokenBase1,
+
+      tokens: {
+        base1: tokenBase1,
+        base2: base2.token,
+        base3: base3.token
+      },
+
+      administradoresIds: {
+        base1: administrador.id,
+        base2: base2.id,
+        base3: base3.id
+      }
+    });
+
+  } catch {
+    return res.status(503).json({
+      error: "Não foi possível realizar a autenticação administrativa nas três bases."
+    });
+  }
+});
+
+// =============================================
+// FIM DO LOGIN ADMINISTRATIVO UNIFICADO
+// =============================================
+
 //login ADM 
-app.post("/login-pessoa", async (req, res) => {
+
+app.post("/login-pessoa", limitarLoginAdm, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+
   try {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
@@ -3828,8 +4674,20 @@ app.post("/login-pessoa", async (req, res) => {
     const validPassword = await bcrypt.compare(req.body.senha, user.senha);
 
     if (!validPassword) {
-      throw new Error('Password or Email Invalid');
-    }
+  throw new Error('Password or Email Invalid');
+}
+
+// Identifica o tipo de administrador.
+const administrador = await identificarAdministrador(
+  prisma,
+  user.id
+);
+
+if (!administrador) {
+  return res.status(403).json({
+    error: "Administrador não autorizado."
+  });
+}
 
     await prisma.pix_Pessoa.update({
       where: {
@@ -3846,7 +4704,16 @@ app.post("/login-pessoa", async (req, res) => {
     }
 
 
-    return res.json({ email: user.email, id: user.id, type: "pessoa", key: "ADMIN", name: user.nome, lastLogin: user.ultimoAcesso, token });
+    return res.json({
+  email: user.email,
+  id: user.id,
+  type: "pessoa",
+  key: "ADMIN",
+  name: user.nome,
+  lastLogin: user.ultimoAcesso,
+  token,
+  tipoAdministrador: administrador.tipo
+});
   } catch (error) {
 
     const { message } = error as Error;
@@ -4246,14 +5113,35 @@ app.get("/maquinas", verifyJWT, async (req: any, res) => {
 });
 
 
-app.get("/maquinas-adm", verifyJwtPessoa, async (req: any, res) => {
-
+app.get("/maquinas-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
 
-    const maquinas = await prisma.pix_Maquina.findMany({
-      where: {
-        clienteId: req.query.id,
-      },
+    if (req.tipoAdministrador === "SECUNDARIO") {
+  if (
+    typeof req.query.id !== "string" ||
+    !(await podeAcessarCliente(
+      prisma,
+      req.userId,
+      req.query.id
+    ))
+  ) {
+    return res.status(403).json({
+      error: "Acesso a este cliente não autorizado."
+    });
+  }
+}
+
+const maquinas = await prisma.pix_Maquina.findMany({
+  where: {
+    clienteId: req.query.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  },
       orderBy: {
         dataInclusao: 'desc', // 'asc' para ordenação ascendente, 'desc' para ordenação descendente.
       },
@@ -4393,20 +5281,22 @@ status: {
   }
 });
 
-app.put("/clientes/:id/atualizar-cadastro", verifyJwtPessoa, async (req: any, res) => {
+app.put("/clientes/:id/atualizar-cadastro", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     const { id } = req.params;
     const { cpf, telefone } = req.body;
 
     const cliente = await prisma.pix_Cliente.findFirst({
-      where: {
-        id,
-        pessoaId: req.userId,
-      },
-      select: {
-        id: true,
-      },
-    });
+  where: {
+    id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : { pessoaId: req.userId }),
+  },
+  select: {
+    id: true,
+  },
+});
 
     if (!cliente) {
       return res.status(404).json({
@@ -4433,9 +5323,12 @@ app.put("/clientes/:id/atualizar-cadastro", verifyJwtPessoa, async (req: any, re
     }
 
     const clienteAtualizado = await prisma.pix_Cliente.update({
-      where: {
-        id: cliente.id,
-      },
+  where: {
+    id: cliente.id,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : {}),
+  },
       data: {
         cpf: cpfLimpo || null,
         telefone: telefoneLimpo || null,
@@ -4460,13 +5353,15 @@ app.put("/clientes/:id/atualizar-cadastro", verifyJwtPessoa, async (req: any, re
 
 
 
-app.get("/clientes", verifyJwtPessoa, async (req: any, res) => {
+app.get("/clientes", verifyJwtAdmComPermissoes, async (req: any, res) => {
   console.log(`${req.userId} acessou a rota que busca todos os clientes e suas máquinas.`);
   try {
     const clientesComMaquinas = await prisma.pix_Cliente.findMany({
       where: {
-        pessoaId: req.userId,
-      },
+  ...(req.tipoAdministrador === "PRINCIPAL"
+    ? { pessoaId: req.userId }
+    : filtroClientesAdministrador(req.administrador))
+},
       select: {
   id: true,
   nome: true,
@@ -4566,18 +5461,9 @@ app.post("/internal/client-transfer/receive", async (req, res) => {
       });
     }
 
-    const administradores = await prisma.pix_Pessoa.findMany({
-      select: { id: true },
-      take: 2
-    });
+    const admPrincipal = await obterAdmPrincipal();
 
-    if (administradores.length !== 1) {
-      return res.status(409).json({
-        error: "Administrador de destino não identificado."
-      });
-    }
-
-    const pessoaId = administradores[0].id;
+const pessoaId = admPrincipal.id;
 
     const existente = await prisma.pix_Cliente.findUnique({
       where: {
@@ -4762,7 +5648,7 @@ app.post("/internal/client-transfer/confirm", async (req, res) => {
 
 
 
-app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
+app.post("/ativar-cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
     const { clienteId, dataVencimento } = req.body;
 
@@ -4785,11 +5671,13 @@ app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
     }
 
     const cliente = await prisma.pix_Cliente.findFirst({
-      where: {
-        id: clienteId,
-        pessoaId: req.userId
-      }
-    });
+  where: {
+    id: clienteId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : { pessoaId: req.userId })
+  }
+});
 
     if (!cliente) {
       return res.status(404).json({
@@ -4804,11 +5692,13 @@ app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
     }
 
     const resultado = await prisma.pix_Cliente.updateMany({
-      where: {
-        id: clienteId,
-        pessoaId: req.userId,
-        status: cliente.status
-      },
+  where: {
+    id: clienteId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? filtroClientesAdministrador(req.administrador)
+      : { pessoaId: req.userId }),
+    status: cliente.status
+  },
       data: {
         ativo: true,
         status: null,
@@ -4834,6 +5724,7 @@ app.post("/ativar-cliente", verifyJwtPessoa, async (req: any, res) => {
     });
   }
 });
+
 
 
 
@@ -4876,7 +5767,6 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
             Maquina: true,
             Pagamento: true,
             Cobranca: true,
-            funcionario: true,
             PagamentoCliente: true,
             CobrancasExtras: true,
             FcmToken: true
@@ -4900,8 +5790,16 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       });
     }
 
-    const possuiVinculos = Object.values(cliente._count)
-      .some((quantidade) => quantidade > 0);
+    const quantidadeFuncionarios = await prisma.funcionario.count({
+      where: {
+        clienteId: cliente.id
+      }
+    });
+
+    const possuiVinculos =
+      quantidadeFuncionarios > 0 ||
+      Object.values(cliente._count)
+        .some((quantidade) => quantidade > 0);
 
     if (
       possuiVinculos ||
@@ -4998,6 +5896,19 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       throw new Error("Ativação não confirmada.");
     }
 
+    const funcionariosAntesDaExclusao =
+      await prisma.funcionario.count({
+        where: {
+          clienteId: cliente.id
+        }
+      });
+
+    if (funcionariosAntesDaExclusao > 0) {
+      return res.status(409).json({
+        error: "Cliente possui funcionários vinculados. Exclusão da origem bloqueada."
+      });
+    }
+
     const exclusao = await prisma.pix_Cliente.deleteMany({
       where: {
         id: cliente.id,
@@ -5007,7 +5918,6 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
         Maquina: { none: {} },
         Pagamento: { none: {} },
         Cobranca: { none: {} },
-        funcionario: { none: {} },
         PagamentoCliente: { none: {} },
         CobrancasExtras: { none: {} },
         FcmToken: { none: {} }
@@ -5027,8 +5937,13 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
       retorno: "Cliente transferido e ativado com sucesso."
     });
 
-  } catch {
-    console.error("Transferência de cliente não concluída.");
+  } catch (error: any) {
+    console.error("Transferência de cliente não concluída.", {
+      tipo: error?.name,
+      codigo: error?.code,
+      statusHTTP: error?.response?.status,
+      tabela: error?.meta?.table
+    });
 
     return res.status(503).json({
       error: "Não foi possível concluir a transferência. Atualize a lista e verifique o cadastro antes de tentar novamente."
@@ -5038,13 +5953,44 @@ app.post("/transferir-cliente", verifyJwtPessoa, async (req: any, res) => {
 
 
 
-app.post("/inativar-cliente", verifyJwtPessoa, async (req, res) => {
+
+
+app.post("/inativar-cliente", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
+
+    // Verifica a permissão do ADM secundário.
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+      if (
+        typeof req.body.clienteId !== "string" ||
+        !req.body.clienteId.trim()
+      ) {
+        return res.status(400).json({
+          error: "ID do cliente inválido."
+        });
+      }
+
+      const autorizado = await podeAcessarCliente(
+        prisma,
+        req.userId,
+        req.body.clienteId
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a este cliente não autorizado."
+        });
+      }
+    }
+
     const cliente = await prisma.pix_Cliente.findUnique({
       where: {
-        id: req.body.clienteId
+        id: req.body.clienteId,
+        ...(req.tipoAdministrador === "SECUNDARIO"
+          ? filtroClientesAdministrador(req.administrador)
+          : {})
       },
-    })
+    });
 
     if (!cliente) {
       throw new Error('Client not found');
@@ -5052,14 +5998,20 @@ app.post("/inativar-cliente", verifyJwtPessoa, async (req, res) => {
 
     await prisma.pix_Cliente.update({
       where: {
-        id: req.body.clienteId
+        id: req.body.clienteId,
+        ...(req.tipoAdministrador === "SECUNDARIO"
+          ? filtroClientesAdministrador(req.administrador)
+          : {})
       },
       data: {
         ativo: false
       }
     });
 
-    return res.status(200).json({ "retorno": `CLIENTE ${cliente.nome} BLOQUEADO` });
+    return res.status(200).json({
+      "retorno": `CLIENTE ${cliente.nome} BLOQUEADO`
+    });
+
   } catch (error) {
 
     const { message } = error as Error;
@@ -6821,11 +7773,26 @@ app.get("/pagamentos/:maquinaId", verifyJWT, async (req: any, res) => {
 });
 
 //RELATORIO DE PAGAMENTOS POR MÁQUINA
-app.get("/pagamentos-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => {
-
+app.get("/pagamentos-adm/:maquinaId", verifyJwtAdmComPermissoes, async (req: any, res) => {
   console.log(`${req.params.maquinaId} acessou a rota de pagamentos.`);
 
   try {
+
+    // Verifica a permissão do ADM secundário.
+    if (req.tipoAdministrador === "SECUNDARIO") {
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        req.params.maquinaId
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
+    }
+
     var totalEspecie = 0.0;
     let valorTotal = 0;
     let valorPix = 0
@@ -6841,20 +7808,36 @@ app.get("/pagamentos-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => 
     let taxaCartaoDebito = 0
 
     const pagamentos = await prisma.pix_Pagamento.findMany({
-      where: {
-        maquinaId: req.params.maquinaId,
-        removido: false
-      },
+  where: {
+    maquinaId: req.params.maquinaId,
+    removido: false,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          maquina: {
+            cliente: filtroClientesAdministrador(
+              req.administrador
+            )
+          }
+        }
+      : {})
+  },
       orderBy: {
         data: 'desc', // 'desc' para ordem decrescente (da mais recente para a mais antiga)
       }
     });
 
     const maquina = await prisma.pix_Maquina.findUnique({
-      where: {
-        id: req.params.maquinaId
-      }
-    });
+  where: {
+    id: req.params.maquinaId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  }
+});
 
     if (!maquina) {
       return res.status(404).json({ error: 'Máquina não encontrada' });
@@ -7090,9 +8073,23 @@ app.post("/pagamentos-periodo/:maquinaId", verifyJWT, async (req: any, res) => {
 });
 
 //RELATORIO DE PAGAMENTOS POR MÁQUINA POR PERÍODO
-app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => {
-
+app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtAdmComPermissoes, async (req: any, res) => {
   try {
+
+    // Verifica a permissão do ADM secundário.
+    if (req.tipoAdministrador === "SECUNDARIO") {
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        req.params.maquinaId
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
+    }
 
     var totalEspecie = 0.0;
     let valorTotal = 0;
@@ -7164,23 +8161,48 @@ app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtPessoa, async (req: any,
     // dataFim.setUTCHours(23, 59, 59, 999);
 
     const pagamentos = await prisma.pix_Pagamento.findMany({
-      where: {
-        maquinaId: req.params.maquinaId,
-        data: {
-          gte: dataInicio,
-          lte: dataFim,
-        },
-      },
+  where: {
+    maquinaId: req.params.maquinaId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          maquina: {
+            cliente: filtroClientesAdministrador(
+              req.administrador
+            )
+          }
+        }
+      : {}),
+    data: {
+      gte: dataInicio,
+      lte: dataFim,
+    },
+  },
       orderBy: {
         data: 'desc',
       }
     });
 
     const maquina = await prisma.pix_Maquina.findUnique({
-      where: {
-        id: req.params.maquinaId
-      }
-    });
+  where: {
+    id: req.params.maquinaId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {})
+  }
+});
+
+if (
+  req.tipoAdministrador === "SECUNDARIO" &&
+  !maquina
+) {
+  return res.status(403).json({
+    error: "Acesso a esta máquina não autorizado."
+  });
+}
 
     let totalSemEstorno = 0;
     let totalComEstorno = 0;
@@ -9243,13 +10265,30 @@ async function registrarCreditoRemoto(email: string, ip: string, idMaquina: stri
   }
 }
 
-app.get("/creditos-remotos-adm", verifyJwtPessoa, async (req: any, res) => {
-  try {
+app.get("/creditos-remotos-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {  try {
     const { idMaquina } = req.query;
 
     // Verifica se o idMaquina foi fornecido
-    if (!idMaquina) {
-      return res.status(400).json({ error: "O parâmetro idMaquina é obrigatório." });
+    if (typeof idMaquina !== "string" || !idMaquina.trim()) {
+      return res.status(400).json({
+        error: "O parâmetro idMaquina é obrigatório."
+      });
+    }
+
+    // Verifica a permissão do ADM secundário
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        idMaquina
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
     }
 
     // Busca os últimos 20 registros de CreditoRemoto associados ao idMaquina
@@ -9257,17 +10296,20 @@ app.get("/creditos-remotos-adm", verifyJwtPessoa, async (req: any, res) => {
       where: {
         idMaquina: idMaquina,
       },
-      take: 20, // Limita a 20 registros
+      take: 20,
       orderBy: {
-        dataHora: 'desc', // Ordena por dataHora em ordem decrescente (mais recentes primeiro)
+        dataHora: 'desc',
       },
     });
 
     // Retorna os registros encontrados
     return res.status(200).json(creditos);
+
   } catch (err: any) {
     console.error(err);
-    return res.status(500).json({ error: "Erro ao listar créditos remotos." });
+    return res.status(500).json({
+      error: "Erro ao listar créditos remotos."
+    });
   }
 });
 
@@ -9300,10 +10342,16 @@ app.get("/creditos-remotos-client", verifyJWT, async (req: any, res) => {
 });
 
 
-app.get("/machines-adm", verifyJwtPessoa, async (req: any, res) => {
-  try {
-    // Busca todas as máquinas e inclui a relação com o cliente
+app.get("/machines-adm", verifyJwtAdmComPermissoes, async (req: any, res) => {  try {
+    // Busca as máquinas autorizadas para o administrador
     const maquinas = await prisma.pix_Maquina.findMany({
+      where: req.tipoAdministrador === "SECUNDARIO"
+        ? {
+            cliente: filtroClientesAdministrador(
+              req.administrador
+            )
+          }
+        : {},
       include: {
         cliente: {
           select: {
@@ -10560,10 +11608,18 @@ async function listarMensalidadesAdmin(
 ) {
   try {
     const mensalidades =
-      await prisma.pix_PagamentoCliente.findMany({
-        orderBy: {
-          dataDeVencimento: "desc",
-        },
+  await prisma.pix_PagamentoCliente.findMany({
+    where:
+      req.tipoAdministrador === "SECUNDARIO"
+        ? {
+            Pix_Cliente: filtroClientesAdministrador(
+              req.administrador
+            )
+          }
+        : {},
+    orderBy: {
+      dataDeVencimento: "desc",
+    },
         select: {
           id: true,
           clienteId: true,
@@ -10677,6 +11733,26 @@ async function confirmarPagamentoMensalidade(req: any, res: any) {
           };
         }
 
+        // Verifica a permissão do ADM secundário.
+if (req.tipoAdministrador === "SECUNDARIO") {
+
+  const autorizado = await tx.pix_Cliente.findFirst({
+    where: {
+      id: referencia.clienteId,
+      ...filtroClientesAdministrador(req.administrador)
+    },
+    select: {
+      id: true
+    }
+  });
+
+  if (!autorizado) {
+    return {
+      tipo: "ACESSO_NEGADO",
+    };
+  }
+}
+
         if (mensalidade.status === "PAGO") {
           return {
             tipo: "JA_PAGA",
@@ -10695,12 +11771,20 @@ async function confirmarPagamentoMensalidade(req: any, res: any) {
         const agora = new Date();
 
         const atualizacao = await tx.pix_PagamentoCliente.updateMany({
-          where: {
-            id,
-            status: {
-              in: ["ABERTO", "VENCIDO"],
-            },
-          },
+  where: {
+    id,
+    clienteId: referencia.clienteId,
+    ...(req.tipoAdministrador === "SECUNDARIO"
+      ? {
+          Pix_Cliente: filtroClientesAdministrador(
+            req.administrador
+          )
+        }
+      : {}),
+    status: {
+      in: ["ABERTO", "VENCIDO"],
+    },
+  },
           data: {
             status: "PAGO",
             dataDoPagamento: agora,
@@ -10732,6 +11816,12 @@ async function confirmarPagamentoMensalidade(req: any, res: any) {
         timeout: 15000,
       }
     );
+
+    if (resultado.tipo === "ACESSO_NEGADO") {
+  return res.status(403).json({
+    erro: "Acesso a esta mensalidade não autorizado",
+  });
+}
 
     if (resultado.tipo === "NAO_ENCONTRADA") {
       return res.status(404).json({
@@ -10885,6 +11975,21 @@ async function cadastrarCobrancaExtra(req: any, res: any) {
       });
     }
 
+    // Verifica a permissão do ADM secundário.
+if (req.tipoAdministrador === "SECUNDARIO") {
+  const autorizado = await podeAcessarCliente(
+    prisma,
+    req.userId,
+    clienteId
+  );
+
+  if (!autorizado) {
+    return res.status(403).json({
+      erro: "Acesso a este cliente não autorizado",
+    });
+  }
+}
+
     const base = Math.floor(
       valorTotalCentavos / quantidadeParcelas
     );
@@ -10913,6 +12018,21 @@ async function cadastrarCobrancaExtra(req: any, res: any) {
           WHERE "id" = ${clienteId}
           FOR UPDATE
         `;
+
+        // Confirma novamente a permissão dentro da transação.
+if (req.tipoAdministrador === "SECUNDARIO") {
+  const permissoes = await tx.$queryRaw<{ adminId: string }[]>`
+    SELECT "adminId"
+    FROM "admin_cliente_permissoes"
+    WHERE "adminId" = ${req.userId}
+      AND "clienteId" = ${clienteId}
+    FOR SHARE
+  `;
+
+  if (permissoes.length === 0) {
+    throw new Error("ACESSO_CLIENTE_NEGADO");
+  }
+}
 
         // Não permite adicionar parcelas em competências
         // cuja mensalidade já foi paga ou substituída.
@@ -11023,7 +12143,14 @@ async function cadastrarCobrancaExtra(req: any, res: any) {
       mensagem: "Cobrança extra cadastrada com sucesso",
       cobranca: resultado,
     });
-  } catch (erro: any) {
+    } catch (erro: any) {
+
+    if (erro?.message === "ACESSO_CLIENTE_NEGADO") {
+      return res.status(403).json({
+        erro: "Acesso a este cliente não autorizado",
+      });
+    }
+
     if (
       typeof erro?.message === "string" &&
       erro.message.startsWith("COMPETENCIA_FECHADA:")
@@ -11057,7 +12184,20 @@ async function listarCobrancasExtrasAdmin(req: any, res: any) {
     }
 
     const cobrancas = await prisma.pix_CobrancaExtra.findMany({
-      where: clienteId ? { clienteId } : {},
+      where: {
+  ...(clienteId ? { clienteId } : {}),
+  ...(req.tipoAdministrador === "SECUNDARIO"
+    ? {
+        clienteId: {
+          in: await obterClientesAutorizados(
+            prisma,
+            req.userId
+          ),
+          ...(clienteId ? { equals: clienteId } : {})
+        }
+      }
+    : {})
+},
       include: {
         parcelas: {
           orderBy: {
@@ -11122,6 +12262,21 @@ async function quitarCobrancaExtra(req: any, res: any) {
           WHERE "id" = ${referencia.clienteId}
           FOR UPDATE
         `;
+
+        // Verifica a permissão do ADM secundário.
+if (req.tipoAdministrador === "SECUNDARIO") {
+  const permissoes = await tx.$queryRaw<{ adminId: string }[]>`
+    SELECT "adminId"
+    FROM "admin_cliente_permissoes"
+    WHERE "adminId" = ${req.userId}
+      AND "clienteId" = ${referencia.clienteId}
+    FOR SHARE
+  `;
+
+  if (permissoes.length === 0) {
+    return { tipo: "ACESSO_NEGADO" };
+  }
+}
 
         const cobranca = await tx.pix_CobrancaExtra.findUnique({
           where: { id },
@@ -11246,6 +12401,12 @@ await tx.pix_PagamentoCliente.update({
       { timeout: 15000 }
     );
 
+    if (resultado.tipo === "ACESSO_NEGADO") {
+  return res.status(403).json({
+    erro: "Acesso a esta cobrança não autorizado",
+  });
+}
+
     if (resultado.tipo === "NAO_ENCONTRADA") {
       return res.status(404).json({
         erro: "Cobrança extra não encontrada",
@@ -11318,6 +12479,21 @@ async function cancelarCobrancaExtra(req: any, res: any) {
           WHERE "id" = ${referencia.clienteId}
           FOR UPDATE
         `;
+
+        // Verifica a permissão do ADM secundário.
+if (req.tipoAdministrador === "SECUNDARIO") {
+  const permissoes = await tx.$queryRaw<{ adminId: string }[]>`
+    SELECT "adminId"
+    FROM "admin_cliente_permissoes"
+    WHERE "adminId" = ${req.userId}
+      AND "clienteId" = ${referencia.clienteId}
+    FOR SHARE
+  `;
+
+  if (permissoes.length === 0) {
+    return { tipo: "ACESSO_NEGADO" };
+  }
+}
 
         const cobranca = await tx.pix_CobrancaExtra.findUnique({
           where: { id },
@@ -11419,6 +12595,12 @@ async function cancelarCobrancaExtra(req: any, res: any) {
       { timeout: 15000 }
     );
 
+    if (resultado.tipo === "ACESSO_NEGADO") {
+  return res.status(403).json({
+    erro: "Acesso a esta cobrança não autorizado",
+  });
+}
+
     if (resultado.tipo === "NAO_ENCONTRADA") {
       return res.status(404).json({
         erro: "Cobrança extra não encontrada",
@@ -11461,14 +12643,14 @@ async function cancelarCobrancaExtra(req: any, res: any) {
 // =====================================
 app.get(
   "/admin/mensalidades",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   listarMensalidadesAdmin
 );
 
 app.patch(
   "/admin/mensalidades/:id/confirmar-pagamento",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   confirmarPagamentoMensalidade
 );
@@ -11480,28 +12662,28 @@ app.patch(
 
 app.post(
   "/admin/cobrancas-extras",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   cadastrarCobrancaExtra
 );
 
 app.get(
   "/admin/cobrancas-extras",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   listarCobrancasExtrasAdmin
 );
 
 app.patch(
   "/admin/cobrancas-extras/:id/quitar",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   quitarCobrancaExtra
 );
 
 app.patch(
   "/admin/cobrancas-extras/:id/cancelar",
-  verifyJwtPessoa,
+  verifyJwtAdmComPermissoes,
   verificarAdministradorAtivo,
   cancelarCobrancaExtra
 );
