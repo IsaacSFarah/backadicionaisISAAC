@@ -9428,8 +9428,26 @@ app.get("/creditos-remotos-adm", verifyJwtPessoa, async (req: any, res) => {
     const { idMaquina } = req.query;
 
     // Verifica se o idMaquina foi fornecido
-    if (!idMaquina) {
-      return res.status(400).json({ error: "O parâmetro idMaquina é obrigatório." });
+    if (typeof idMaquina !== "string" || !idMaquina.trim()) {
+      return res.status(400).json({
+        error: "O parâmetro idMaquina é obrigatório."
+      });
+    }
+
+    // Verifica a permissão do ADM secundário
+    if (req.tipoAdministrador === "SECUNDARIO") {
+
+      const autorizado = await podeAcessarMaquina(
+        prisma,
+        req.userId,
+        idMaquina
+      );
+
+      if (!autorizado) {
+        return res.status(403).json({
+          error: "Acesso a esta máquina não autorizado."
+        });
+      }
     }
 
     // Busca os últimos 20 registros de CreditoRemoto associados ao idMaquina
@@ -9437,17 +9455,20 @@ app.get("/creditos-remotos-adm", verifyJwtPessoa, async (req: any, res) => {
       where: {
         idMaquina: idMaquina,
       },
-      take: 20, // Limita a 20 registros
+      take: 20,
       orderBy: {
-        dataHora: 'desc', // Ordena por dataHora em ordem decrescente (mais recentes primeiro)
+        dataHora: 'desc',
       },
     });
 
     // Retorna os registros encontrados
     return res.status(200).json(creditos);
+
   } catch (err: any) {
     console.error(err);
-    return res.status(500).json({ error: "Erro ao listar créditos remotos." });
+    return res.status(500).json({
+      error: "Erro ao listar créditos remotos."
+    });
   }
 });
 
