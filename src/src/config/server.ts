@@ -16,7 +16,7 @@ import { Pool } from 'pg';
 import dotenv from 'dotenv';
 import { Console, error } from "console";
 import { createServer } from "http";
-import { randomUUID } from "crypto";
+import { randomUUID, randomBytes, createHash } from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import admin from "firebase-admin";
 
@@ -5916,14 +5916,28 @@ app.post("/energy-session", async (req: any, res: any) => {
 
   try {
 
-    const {
-      machineId,
-      pagamentoId,
-      voltage,
-      current,
-      averagePower,
-      energyKwh
-    } = req.body || {};
+   const {
+  machineId,
+  sessaoId,
+  pagamentoId,
+  voltage,
+  current,
+  averagePower,
+  energyKwh
+} = req.body || {};
+
+// Validacao do identificador unico da sessao
+
+if (
+  typeof sessaoId !== "string" ||
+  !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessaoId)
+) {
+  return res.status(400).json({
+    error: "sessaoId invalido ou nao informado"
+  });
+}
+
+const sessaoIdNormalizado = sessaoId.toLowerCase();
 
     console.log("[ENERGIA] Recebendo sessao:", machineId);
 
@@ -5960,31 +5974,68 @@ app.post("/energy-session", async (req: any, res: any) => {
       });
     }
 
-    // Busca a maquina cadastrada
+    // ==================================================
+// Validacao do token individual da ESP32
+// ==================================================
 
-    const maquina = await prisma.pix_Maquina.findUnique({
-      where: {
-        id: machineId
-      },
-      select: {
-        id: true,
-        nome: true,
-        valorKwh: true
-      }
-    });
+const tokenEnergia = req.headers["x-energy-token"];
 
-    if (!maquina) {
+if (
+  typeof tokenEnergia !== "string" ||
+  !/^[a-f0-9]{64}$/.test(tokenEnergia)
+) {
 
-      console.log(
-        "[ENERGIA] Maquina nao encontrada:",
-        machineId
-      );
+  console.log(
+    "[ENERGIA] Token ausente ou invalido:",
+    machineId
+  );
 
-      return res.status(404).json({
-        error: "Maquina nao encontrada"
-      });
-    }
+  return res.status(401).json({
+    error: "Token de energia invalido"
+  });
 
+}
+
+// Calcula o hash do token recebido
+
+const tokenHash = createHash("sha256")
+  .update(tokenEnergia)
+  .digest("hex");
+
+// Busca a maquina pelo ID e token autorizado
+
+const maquina = await prisma.pix_Maquina.findFirst({
+
+  where: {
+    id: machineId,
+    tokenEnergiaHash: tokenHash
+  },
+
+  select: {
+    id: true,
+    nome: true,
+    valorKwh: true
+  }
+
+});
+
+if (!maquina) {
+
+  console.log(
+    "[ENERGIA] Acesso negado:",
+    machineId
+  );
+
+  return res.status(401).json({
+    error: "Controladora nao autorizada"
+  });
+
+}
+
+console.log(
+  "[ENERGIA] ESP32 autenticada:",
+  maquina.nome
+);
     // Verifica se o pagamento pertence a maquina
 
     let pagamentoVinculado: string | null = null;
@@ -6035,8 +6086,17 @@ app.post("/energy-session", async (req: any, res: any) => {
 
     // Registra a sessao no PostgreSQL
 
-    const sessao = await prisma.pix_EnergiaSessao.create({
-      data: {
+    const sessao = await prisma.pix_EnergiaSessao.upsert({
+
+  where: {
+    sessaoId: sessaoIdNormalizado
+  },
+
+  update: {},
+
+  create: {
+
+    sessaoId: sessaoIdNormalizado,
 
         maquinaId: machineId,
         pagamentoId: pagamentoVinculado,
@@ -6054,6 +6114,15 @@ app.post("/energy-session", async (req: any, res: any) => {
 
       }
     });
+    // Impede utilizacao de sessao de outra maquina
+
+if (sessao.maquinaId !== machineId) {
+
+  return res.status(409).json({
+    error: "Sessao pertence a outra maquina"
+  });
+
+}
 
     // Logs para acompanhamento na Heroku
 
@@ -6073,13 +6142,17 @@ app.post("/energy-session", async (req: any, res: any) => {
 
     return res.status(201).json({
 
-      success: true,
-      message: "Sessao de energia registrada",
-      sessaoId: sessao.sessaoId,
-      consumoKwh: energyKwh,
-      custoEnergia: custoEnergia
+  success: true,
+  message: "Sessao de energia registrada",
+  sessaoId: sessao.sessaoId,
 
-    });
+  consumoKwh: Number(sessao.consumoKwh),
+
+  custoEnergia: sessao.custoEnergia !== null
+    ? Number(sessao.custoEnergia)
+    : null
+
+});
 
   } catch (error) {
 
@@ -6671,6 +6744,206 @@ app.put("/energia/configuracao/:maquinaId", verifyJWTEnergia, async (req: any, r
   }
 
 });
+
+// ==================================================
+// Geracao de token individual da ESP32
+// ==================================================
+
+app.post("/energia/token/:maquinaId", verifyJwtPessoa, async (req: any, res: any) => {
+
+  try {
+
+    const { maquinaId } = req.params;
+
+    if (
+      typeof req.userId !== "string" ||
+      !req.userId
+    ) {
+
+      return res.status(401).json({
+        error: "Nao autorizado"
+      });
+
+    }
+
+    // Verifica se a maquina pertence ao administrador
+
+    const maquina = await prisma.pix_Maquina.findFirst({
+
+      where: {
+        id: maquinaId,
+        pessoaId: req.userId
+      },
+
+      select: {
+        id: true,
+        nome: true,
+        tokenEnergiaHash: true
+      }
+
+    });
+
+    if (!maquina) {
+
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+
+    }
+
+    // Verifica se ja existe um token cadastrado
+
+    const substituir = req.body?.substituir === true;
+
+    if (maquina.tokenEnergiaHash && !substituir) {
+
+      return res.status(409).json({
+        error: "Esta maquina ja possui um token",
+        possuiToken: true
+      });
+
+    }
+
+    // Gera token aleatorio de 256 bits
+
+    const token = randomBytes(32).toString("hex");
+
+    // Gera hash SHA-256
+
+    const tokenHash = createHash("sha256")
+      .update(token)
+      .digest("hex");
+
+    // Armazena somente o hash no PostgreSQL
+
+    const resultado = await prisma.pix_Maquina.updateMany({
+
+      where: {
+        id: maquina.id,
+        pessoaId: req.userId,
+        tokenEnergiaHash: maquina.tokenEnergiaHash
+      },
+
+      data: {
+        tokenEnergiaHash: tokenHash
+      }
+
+    });
+
+    if (resultado.count === 0) {
+
+      return res.status(409).json({
+        error: "Maquina ou token alterado. Tente novamente"
+      });
+
+    }
+
+    // Logs sem revelar o token
+
+    console.log("====================================");
+    console.log("[ENERGIA] TOKEN ESP32 GERADO");
+    console.log("[ENERGIA] Maquina:", maquina.nome);
+    console.log("[ENERGIA] ID:", maquina.id);
+    console.log("[ENERGIA] Administrador:", req.userId);
+    console.log("[ENERGIA] Token substituido:", !!maquina.tokenEnergiaHash);
+    console.log("====================================");
+
+    // Impede armazenamento da resposta em cache
+
+    res.setHeader("Cache-Control", "no-store");
+
+    // Token original exibido somente neste momento
+
+    return res.status(201).json({
+
+      success: true,
+      message: "Token gerado com sucesso",
+
+      maquinaId: maquina.id,
+      maquinaNome: maquina.nome,
+
+      token: token,
+
+      substituido: !!maquina.tokenEnergiaHash
+
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[ENERGIA] Erro ao gerar token:",
+      error
+    );
+
+    return res.status(500).json({
+      error: "Erro ao gerar token da ESP32"
+    });
+
+  }
+
+});
+
+// Consulta do status do token da ESP32
+
+app.get("/energia/token/:maquinaId", verifyJwtPessoa, async (req: any, res: any) => {
+
+  try {
+
+    const { maquinaId } = req.params;
+
+    if (typeof req.userId !== "string" || !req.userId) {
+
+      return res.status(401).json({
+        error: "Nao autorizado"
+      });
+
+    }
+
+    const maquina = await prisma.pix_Maquina.findFirst({
+
+      where: {
+        id: maquinaId,
+        pessoaId: req.userId
+      },
+
+      select: {
+        id: true,
+        nome: true,
+        tokenEnergiaHash: true
+      }
+
+    });
+
+    if (!maquina) {
+
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+
+    }
+
+    return res.status(200).json({
+
+      success: true,
+      maquinaId: maquina.id,
+      maquinaNome: maquina.nome,
+      possuiToken: !!maquina.tokenEnergiaHash
+
+    });
+
+  } catch (error) {
+
+    console.error("[ENERGIA] Erro ao consultar token:", error);
+
+    return res.status(500).json({
+      error: "Erro ao consultar token"
+    });
+
+  }
+
+});
+
+
 
 
 
