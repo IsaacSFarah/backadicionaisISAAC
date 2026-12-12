@@ -323,6 +323,7 @@ const espWsPendentes = new Map<string, {
   requestId: string;
   machineId: string;
   pagamentoId?: string;
+  valorBonus: number;
   valorDoPix: string;
   pulsos: string;
   source: string;
@@ -624,6 +625,7 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
     requestId,
     machineId,
     pagamentoId: options?.pagamentoId,
+    valorBonus: calculo.bonus,
     valorDoPix: calculo.valorPixAtualStr,
     pulsos: calculo.pulsosFormatados,
     source: options?.source || "SERVER_PUSH",
@@ -697,8 +699,10 @@ async function confirmarPendenciaWs(requestId: string, machineId: string, nivelD
     const resultadoConfirmacao = await prisma.pix_Pagamento.updateMany({
       where: {
         id: pendencia.pagamentoId,
+        maquinaId: machineId,        
         estornado: false,
         status: "PENDENTE",
+        ...(pendencia.valorBonus > 0 ? { valorBonus: pendencia.valorBonus } : {}),
       },
       data: {
         status: "CONFIRMADO",
