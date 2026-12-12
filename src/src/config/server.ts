@@ -5818,6 +5818,868 @@ app.post("/webhookmercadopago/:id", async (req: any, res: any) => {
   }
 });
 
+//------------------------------------------------------------------------------------------------------------------------------------
+
+// ==================================================
+// INICIO - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
+// Recebimento dos dados de energia enviados pela ESP32
+// Compatibilidade com o firmware atual do aspirador
+
+// Autenticacao exclusiva do modulo de energia
+
+function verifyJWTEnergia(
+  req: any,
+  res: Response,
+  next: NextFunction
+): void {
+
+  const token = req.headers["x-access-token"];
+
+  if (typeof token !== "string" || !token) {
+    res.status(401).json({
+      error: "Token nao fornecido"
+    });
+    return;
+  }
+
+  // Verifica token do cliente
+
+  try {
+
+    const decoded: any = jwt.verify(
+      token,
+      SECRET as string
+    );
+
+    if (
+      typeof decoded.userId === "string" &&
+      decoded.userId
+    ) {
+
+      req.userId = decoded.userId;
+
+      req.filtroEnergia = {
+        clienteId: decoded.userId
+      };
+
+      next();
+      return;
+
+    }
+
+  } catch {
+
+    // Tenta autenticacao administrativa
+
+  }
+
+  // Verifica token do administrador
+
+  try {
+
+    const decoded: any = jwt.verify(
+      token,
+      SECRET_PESSOA as string
+    );
+
+    if (
+      typeof decoded.userId === "string" &&
+      decoded.userId
+    ) {
+
+      req.userId = decoded.userId;
+
+      req.filtroEnergia = {
+        pessoaId: decoded.userId
+      };
+
+      next();
+      return;
+
+    }
+
+  } catch {
+
+    // Token invalido
+
+  }
+
+  res.status(401).json({
+    error: "Token invalido ou expirado"
+  });
+
+}
+
+app.post("/energy-session", async (req: any, res: any) => {
+
+  try {
+
+    const {
+      machineId,
+      pagamentoId,
+      voltage,
+      current,
+      averagePower,
+      energyKwh
+    } = req.body || {};
+
+    console.log("[ENERGIA] Recebendo sessao:", machineId);
+
+    // Validacao da identificacao da maquina
+
+    if (
+      typeof machineId !== "string" ||
+      !machineId.trim()
+    ) {
+      return res.status(400).json({
+        error: "machineId obrigatorio"
+      });
+    }
+
+    // Validacao dos dados recebidos do PZEM
+
+    const medicoes = [
+      voltage,
+      current,
+      averagePower,
+      energyKwh
+    ];
+
+    if (
+      medicoes.some(
+        valor =>
+          typeof valor !== "number" ||
+          !Number.isFinite(valor) ||
+          valor < 0
+      )
+    ) {
+      return res.status(400).json({
+        error: "Dados de energia invalidos"
+      });
+    }
+
+    // Busca a maquina cadastrada
+
+    const maquina = await prisma.pix_Maquina.findUnique({
+      where: {
+        id: machineId
+      },
+      select: {
+        id: true,
+        nome: true,
+        valorKwh: true
+      }
+    });
+
+    if (!maquina) {
+
+      console.log(
+        "[ENERGIA] Maquina nao encontrada:",
+        machineId
+      );
+
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+    }
+
+    // Verifica se o pagamento pertence a maquina
+
+    let pagamentoVinculado: string | null = null;
+    let tipoPagamento: string | null = null;
+
+    if (
+      typeof pagamentoId === "string" &&
+      pagamentoId.trim()
+    ) {
+
+      const pagamento = await prisma.pix_Pagamento.findFirst({
+        where: {
+          id: pagamentoId,
+          maquinaId: machineId
+        },
+        select: {
+          id: true,
+          tipo: true
+        }
+      });
+
+      if (pagamento) {
+
+        pagamentoVinculado = pagamento.id;
+        tipoPagamento = pagamento.tipo;
+
+      } else {
+
+        console.log(
+          "[ENERGIA] Pagamento nao localizado:",
+          pagamentoId
+        );
+
+      }
+    }
+
+    // Calcula o custo da energia consumida
+
+    const valorKwh =
+      maquina.valorKwh !== null
+        ? Number(maquina.valorKwh)
+        : null;
+
+    const custoEnergia =
+      valorKwh !== null
+        ? Number((energyKwh * valorKwh).toFixed(6))
+        : null;
+
+    // Registra a sessao no PostgreSQL
+
+    const sessao = await prisma.pix_EnergiaSessao.create({
+      data: {
+
+        maquinaId: machineId,
+        pagamentoId: pagamentoVinculado,
+        tipoPagamento: tipoPagamento,
+
+        fim: new Date(),
+
+        tensao: voltage,
+        corrente: current,
+        potenciaMedia: averagePower,
+        consumoKwh: energyKwh,
+
+        valorKwh: valorKwh,
+        custoEnergia: custoEnergia
+
+      }
+    });
+
+    // Logs para acompanhamento na Heroku
+
+    console.log("====================================");
+    console.log("[ENERGIA] SESSAO REGISTRADA");
+    console.log("[ENERGIA] Maquina:", maquina.nome);
+    console.log("[ENERGIA] ID:", machineId);
+    console.log("[ENERGIA] Sessao:", sessao.sessaoId);
+    console.log("[ENERGIA] Pagamento:", pagamentoVinculado);
+    console.log("[ENERGIA] Tensao:", voltage, "V");
+    console.log("[ENERGIA] Corrente:", current, "A");
+    console.log("[ENERGIA] Potencia media:", averagePower, "W");
+    console.log("[ENERGIA] Consumo:", energyKwh, "kWh");
+    console.log("[ENERGIA] Valor kWh:", valorKwh);
+    console.log("[ENERGIA] Custo:", custoEnergia);
+    console.log("====================================");
+
+    return res.status(201).json({
+
+      success: true,
+      message: "Sessao de energia registrada",
+      sessaoId: sessao.sessaoId,
+      consumoKwh: energyKwh,
+      custoEnergia: custoEnergia
+
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[ENERGIA] Erro ao registrar sessao:",
+      error
+    );
+
+    return res.status(500).json({
+      error: "Erro ao registrar sessao de energia"
+    });
+
+  }
+
+});
+
+// Consulta do historico de energia pelo cliente
+
+app.get("/energia/:maquinaId", verifyJWTEnergia, async (req: any, res: any) => {
+
+  try {
+
+    const { maquinaId } = req.params;
+
+    if (!req.userId) {
+      return res.status(401).json({
+        error: "Nao autorizado"
+      });
+    }
+
+    // Verifica se a maquina pertence ao cliente
+
+    const maquina = await prisma.pix_Maquina.findFirst({
+      where: {
+        id: maquinaId,
+        ...req.filtroEnergia
+      },
+      select: {
+        id: true,
+        nome: true,
+        valorKwh: true,
+        potenciaWatts: true,
+        segundosPorPulso: true
+      }
+    });
+
+    if (!maquina) {
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+    }
+
+    // Paginacao do historico
+
+    const pagina = Number(req.query.pagina ?? 1);
+
+    if (
+      !Number.isSafeInteger(pagina) ||
+      pagina < 1 ||
+      pagina > 100000
+    ) {
+      return res.status(400).json({
+        error: "Pagina invalida"
+      });
+    }
+
+    const limite = 100;
+
+    // Busca as sessoes de energia
+
+    const [sessoes, total] = await Promise.all([
+
+      prisma.pix_EnergiaSessao.findMany({
+        where: {
+          maquinaId: maquina.id
+        },
+        orderBy: [
+          { dataInclusao: "desc" },
+          { id: "desc" }
+        ],
+        skip: (pagina - 1) * limite,
+        take: limite
+      }),
+
+      prisma.pix_EnergiaSessao.count({
+        where: {
+          maquinaId: maquina.id
+        }
+      })
+
+    ]);
+
+    console.log(
+      "[ENERGIA] Historico consultado:",
+      maquina.nome
+    );
+
+    return res.status(200).json({
+      maquina,
+      pagina,
+      limite,
+      total,
+      totalPaginas: Math.ceil(total / limite),
+      sessoes
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[ENERGIA] Erro ao consultar historico:",
+      error
+    );
+
+    return res.status(500).json({
+      error: "Erro ao consultar historico de energia"
+    });
+
+  }
+
+});
+
+
+// Consulta do resumo financeiro de energia
+
+app.get("/energia/resumo/:maquinaId", verifyJWTEnergia, async (req: any, res: any) => {
+
+  try {
+
+    const { maquinaId } = req.params;
+
+    if (!req.userId) {
+      return res.status(401).json({
+        error: "Nao autorizado"
+      });
+    }
+
+    // Verifica se a maquina pertence ao cliente
+
+    const maquina = await prisma.pix_Maquina.findFirst({
+      where: {
+        id: maquinaId,
+        ...req.filtroEnergia
+      },
+      select: {
+        id: true,
+        nome: true,
+        valorKwh: true,
+        potenciaWatts: true,
+        segundosPorPulso: true
+      }
+    });
+
+    if (!maquina) {
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+    }
+
+    // Periodos disponiveis
+
+    const periodo = String(req.query.periodo || "mensal");
+
+    const agora = new Date();
+
+    // Horario de Brasilia (UTC-3)
+
+    const agoraBrasil = new Date(
+      agora.getTime() - 3 * 60 * 60 * 1000
+    );
+
+    const ano = agoraBrasil.getUTCFullYear();
+    const mes = agoraBrasil.getUTCMonth();
+    const dia = agoraBrasil.getUTCDate();
+
+    let inicio: Date;
+    let fim: Date = agora;
+
+    switch (periodo) {
+
+      case "diario":
+
+        inicio = new Date(
+          Date.UTC(ano, mes, dia, 3)
+        );
+
+        break;
+
+      case "mensal":
+
+        inicio = new Date(
+          Date.UTC(ano, mes, 1, 3)
+        );
+
+        break;
+
+      case "anual":
+
+        inicio = new Date(
+          Date.UTC(ano, 0, 1, 3)
+        );
+
+        break;
+
+      case "personalizado":
+
+        if (!req.query.inicio || !req.query.fim) {
+
+          return res.status(400).json({
+            error: "Informe a data inicial e final"
+          });
+
+        }
+
+        const dataInicio = String(req.query.inicio);
+        const dataFim = String(req.query.fim);
+
+        const formatoData = /^\d{4}-\d{2}-\d{2}$/;
+
+        if (
+          !formatoData.test(dataInicio) ||
+          !formatoData.test(dataFim)
+        ) {
+
+          return res.status(400).json({
+            error: "Utilize datas no formato AAAA-MM-DD"
+          });
+
+        }
+
+        inicio = new Date(
+          dataInicio + "T00:00:00-03:00"
+        );
+
+        fim = new Date(
+          dataFim + "T00:00:00-03:00"
+        );
+
+        fim.setUTCDate(fim.getUTCDate() + 1);
+
+        break;
+
+      default:
+
+        return res.status(400).json({
+          error: "Periodo invalido"
+        });
+
+    }
+
+    // Valida o intervalo selecionado
+
+    if (
+      !Number.isFinite(inicio.getTime()) ||
+      !Number.isFinite(fim.getTime()) ||
+      inicio >= fim
+    ) {
+
+      return res.status(400).json({
+        error: "Intervalo de datas invalido"
+      });
+
+    }
+
+    // Filtro das sessoes
+
+    const filtro = {
+      maquinaId: maquina.id,
+      dataInclusao: {
+        gte: inicio,
+        lt: fim
+      }
+    };
+
+    // Calcula os totais diretamente no PostgreSQL
+
+    const resumo = await prisma.pix_EnergiaSessao.aggregate({
+
+      where: filtro,
+
+      _count: {
+        id: true,
+        custoEnergia: true,
+        duracaoSegundos: true
+      },
+
+      _sum: {
+        consumoKwh: true,
+        custoEnergia: true,
+        duracaoSegundos: true
+      },
+
+      _avg: {
+        tensao: true,
+        corrente: true,
+        potenciaMedia: true
+      },
+
+      _max: {
+        potenciaMaxima: true
+      }
+
+    });
+
+    const totalSessoes = resumo._count.id;
+
+    const consumoTotal = Number(
+      resumo._sum.consumoKwh ?? 0
+    );
+
+    const custoTotal =
+      resumo._sum.custoEnergia === null
+        ? null
+        : Number(resumo._sum.custoEnergia);
+
+    const duracaoTotal =
+      resumo._sum.duracaoSegundos ?? null;
+
+    const sessoesSemCusto =
+      totalSessoes - resumo._count.custoEnergia;
+
+    const sessoesSemDuracao =
+      totalSessoes - resumo._count.duracaoSegundos;
+
+    // Logs para acompanhamento na Heroku
+
+    console.log("====================================");
+    console.log("[ENERGIA] RESUMO CONSULTADO");
+    console.log("[ENERGIA] Maquina:", maquina.nome);
+    console.log("[ENERGIA] Periodo:", periodo);
+    console.log("[ENERGIA] Sessoes:", totalSessoes);
+    console.log("[ENERGIA] Consumo:", consumoTotal, "kWh");
+    console.log("[ENERGIA] Custo:", custoTotal);
+    console.log("====================================");
+
+    return res.status(200).json({
+
+      maquina,
+
+      periodo,
+      inicio,
+      fim,
+
+      totalSessoes,
+
+      consumoTotalKwh: consumoTotal,
+      custoTotalEnergia: custoTotal,
+
+      sessoesSemCusto,
+      sessoesSemDuracao,
+
+      duracaoTotalSegundos: duracaoTotal,
+
+      tensaoMedia: resumo._avg.tensao,
+      correnteMedia: resumo._avg.corrente,
+      potenciaMedia: resumo._avg.potenciaMedia,
+      potenciaMaxima: resumo._max.potenciaMaxima
+
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[ENERGIA] Erro ao consultar resumo:",
+      error
+    );
+
+    return res.status(500).json({
+      error: "Erro ao consultar resumo de energia"
+    });
+
+  }
+
+});
+
+
+// Configuracao individual do aspirador
+
+app.put("/energia/configuracao/:maquinaId", verifyJWTEnergia, async (req: any, res: any) => {
+
+  try {
+
+    const { maquinaId } = req.params;
+
+    if (!req.userId) {
+      return res.status(401).json({
+        error: "Nao autorizado"
+      });
+    }
+
+    const {
+      valorKwh,
+      potenciaWatts,
+      segundosPorPulso
+    } = req.body || {};
+
+    // Verifica se a maquina pertence ao cliente
+
+    const maquina = await prisma.pix_Maquina.findFirst({
+      where: {
+        id: maquinaId,
+        ...req.filtroEnergia
+      },
+      select: {
+        id: true,
+        nome: true
+      }
+    });
+
+    if (!maquina) {
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+    }
+
+    const dados: {
+      valorKwh?: number | null;
+      potenciaWatts?: number | null;
+      segundosPorPulso?: number;
+    } = {};
+
+    // Configuracao do valor do kWh
+
+    if (valorKwh !== undefined) {
+
+      if (valorKwh === null) {
+
+        dados.valorKwh = null;
+
+      } else {
+
+        if (
+          typeof valorKwh !== "number" ||
+          !Number.isFinite(valorKwh) ||
+          valorKwh < 0 ||
+          valorKwh > 100
+        ) {
+
+          return res.status(400).json({
+            error: "Valor do kWh invalido"
+          });
+
+        }
+
+        dados.valorKwh = Number(
+          valorKwh.toFixed(4)
+        );
+
+      }
+
+    }
+
+    // Configuracao da potencia nominal
+
+    if (potenciaWatts !== undefined) {
+
+      if (potenciaWatts === null) {
+
+        dados.potenciaWatts = null;
+
+      } else {
+
+        if (
+          typeof potenciaWatts !== "number" ||
+          !Number.isInteger(potenciaWatts) ||
+          potenciaWatts < 1 ||
+          potenciaWatts > 50000
+        ) {
+
+          return res.status(400).json({
+            error: "Potencia em watts invalida"
+          });
+
+        }
+
+        dados.potenciaWatts = potenciaWatts;
+
+      }
+
+    }
+
+    // Configuracao do tempo por pulso
+
+    if (segundosPorPulso !== undefined) {
+
+      if (
+        typeof segundosPorPulso !== "number" ||
+        !Number.isInteger(segundosPorPulso) ||
+        segundosPorPulso < 1 ||
+        segundosPorPulso > 3600
+      ) {
+
+        return res.status(400).json({
+          error: "Tempo por pulso invalido"
+        });
+
+      }
+
+      dados.segundosPorPulso = segundosPorPulso;
+
+    }
+
+    // Verifica se existe alguma alteracao
+
+    if (Object.keys(dados).length === 0) {
+
+      return res.status(400).json({
+        error: "Nenhuma configuracao informada"
+      });
+
+    }
+
+    // Atualiza somente a maquina do cliente autenticado
+
+    const resultado = await prisma.pix_Maquina.updateMany({
+
+      where: {
+        id: maquina.id,
+        ...req.filtroEnergia
+      },
+
+      data: dados
+
+    });
+
+    if (resultado.count === 0) {
+
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+
+    }
+
+    const maquinaAtualizada = await prisma.pix_Maquina.findFirst({
+
+  where: {
+    id: maquina.id,
+    ...req.filtroEnergia
+  },
+
+      select: {
+        id: true,
+        nome: true,
+        valorKwh: true,
+        potenciaWatts: true,
+        segundosPorPulso: true
+      }
+
+    });
+
+    if (!maquinaAtualizada) {
+
+      return res.status(404).json({
+        error: "Maquina nao encontrada"
+      });
+
+    }
+
+    // Logs para acompanhamento na Heroku
+
+    console.log("====================================");
+    console.log("[ASPIRADOR] CONFIGURACAO ATUALIZADA");
+    console.log("[ASPIRADOR] Maquina:", maquina.nome);
+    console.log("[ASPIRADOR] ID:", maquina.id);
+    console.log("[ASPIRADOR] Cliente:", req.userId);
+    console.log("[ASPIRADOR] Valor kWh:", maquinaAtualizada.valorKwh);
+    console.log("[ASPIRADOR] Potencia:", maquinaAtualizada.potenciaWatts, "W");
+    console.log("[ASPIRADOR] Tempo por pulso:", maquinaAtualizada.segundosPorPulso, "s");
+    console.log("====================================");
+
+    return res.status(200).json({
+
+      success: true,
+      message: "Configuracao atualizada com sucesso",
+      maquina: maquinaAtualizada
+
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[ASPIRADOR] Erro ao atualizar configuracao:",
+      error
+    );
+
+    return res.status(500).json({
+      error: "Erro ao atualizar configuracao"
+    });
+
+  }
+
+});
+
+
+
+// ==================================================
+// FIM - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
+//------------------------------------------------------------------------------------------------------------------------------------
+
 //STORE ID MAQ ?valor=1
 app.post("/rota-recebimento-especie/:id", async (req: any, res: any) => {
 
