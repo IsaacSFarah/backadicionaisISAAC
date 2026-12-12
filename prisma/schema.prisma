@@ -39,6 +39,7 @@ model Pix_Maquina {
   segundosPorPulso Int      @default(60)
   potenciaWatts    Int?
   valorKwh         Decimal? @db.Decimal(10, 4)
+  tokenEnergiaHash String? @unique
   SessoesEnergia   Pix_EnergiaSessao[]
 
   // ==================================================
