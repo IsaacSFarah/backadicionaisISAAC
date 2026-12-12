@@ -31,6 +31,31 @@ model Pix_Maquina {
   pessoa                  Pix_Pessoa      @relation(fields: [pessoaId], references: [id])
   Pagamento               Pix_Pagamento[]
   Link                    pix_Link[]
+
+  // ==================================================
+  // INICIO - MODULO ASPIRADORES
+  // ==================================================
+
+  segundosPorPulso Int      @default(60)
+  potenciaWatts    Int?
+  valorKwh         Decimal? @db.Decimal(10, 4)
+  SessoesEnergia   Pix_EnergiaSessao[]
+
+  // ==================================================
+  // FIM - MODULO ASPIRADORES
+  // ==================================================
+
+  // ==================================================
+  // INICIO - MODULO PUBLICIDADE
+  // ==================================================
+
+  publicidadeAtiva Boolean   @default(false)
+  Telas             Pix_Tela[]
+
+  // ==================================================
+  // FIM - MODULO PUBLICIDADE
+  // ==================================================
+
 }
 
 model Pix_Pessoa {
@@ -82,6 +107,17 @@ model Pix_Cliente {
   notificarMaquinaOff    Boolean @default(true)
   notificarPagamentos    Boolean @default(true)
   notificarSaidaProduto  Boolean @default(true)
+
+      // ==================================================
+  // INICIO - MODULO PUBLICIDADE
+  // ==================================================
+
+  Anunciantes Pix_Anunciante[]
+
+  // ==================================================
+  // FIM - MODULO PUBLICIDADE
+  // ==================================================
+
 }
   
 model Pix_Pagamento {
@@ -102,6 +138,17 @@ model Pix_Pagamento {
   valorBonus        Int?         @default(0)
   cliente           Pix_Cliente? @relation(fields: [clienteId], references: [id])
   maquina           Pix_Maquina  @relation(fields: [maquinaId], references: [id])
+
+  // ==================================================
+  // INICIO - MODULO ASPIRADORES
+  // ==================================================
+
+  SessoesEnergia Pix_EnergiaSessao[]
+
+  // ==================================================
+  // FIM - MODULO ASPIRADORES
+  // ==================================================
+
 }
 
 model Funcionario {
@@ -259,3 +306,170 @@ model Pix_ParcelaExtra {
   @@index([mensalidadeId])
   @@map("parcelas-extras")
 }
+
+// ==================================================
+// INICIO - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
+model Pix_EnergiaSessao {
+  id                String    @id @default(uuid())
+  sessaoId          String    @unique @default(uuid())
+  maquinaId         String
+  pagamentoId       String?
+  tipoPagamento     String?
+
+  // Dados da utilizacao
+  inicio            DateTime?
+  fim               DateTime?
+  duracaoSegundos   Int?
+
+  // Dados recebidos do PZEM
+  tensao            Float?
+  corrente          Float?
+  potenciaMedia     Float?
+  potenciaMaxima    Float?
+  consumoKwh        Decimal   @db.Decimal(14, 6)
+
+  // Controle financeiro da energia
+  valorKwh          Decimal?  @db.Decimal(10, 4)
+  custoEnergia      Decimal?  @db.Decimal(12, 6)
+
+  dataInclusao      DateTime  @default(now())
+
+  maquina   Pix_Maquina    @relation(fields: [maquinaId], references: [id])
+  pagamento Pix_Pagamento? @relation(fields: [pagamentoId], references: [id])
+
+  @@index([maquinaId, dataInclusao])
+  @@index([pagamentoId])
+}
+
+// ==================================================
+// FIM - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
+
+// ==================================================
+// INICIO - MODULO PUBLICIDADE
+// ==================================================
+
+// Cadastro das empresas anunciantes
+
+model Pix_Anunciante {
+  id           String   @id @default(uuid())
+  clienteId    String
+  nome         String
+  nomeFantasia String?
+  cpfCnpj      String?
+  telefone     String?
+  email        String?
+  endereco     String?
+  observacao   String?
+  ativo        Boolean  @default(true)
+  dataInclusao DateTime @default(now())
+  atualizadoEm DateTime @updatedAt
+
+  cliente   Pix_Cliente    @relation(fields: [clienteId], references: [id])
+  Campanhas Pix_Campanha[]
+
+  @@index([clienteId])
+}
+
+
+// Cadastro das telas instaladas nos aspiradores
+
+model Pix_Tela {
+  id              String    @id @default(uuid())
+  maquinaId       String
+  nome            String
+  identificador   String    @unique @default(uuid())
+  tokenHash       String?   @unique
+  ativa           Boolean   @default(true)
+  ultimaConexao   DateTime?
+  versaoApp       String?
+  nivelDeSinal    Int?
+  dataInclusao    DateTime  @default(now())
+  atualizadoEm    DateTime  @updatedAt
+
+  maquina   Pix_Maquina        @relation(fields: [maquinaId], references: [id])
+  Campanhas Pix_CampanhaTela[]
+
+  @@index([maquinaId])
+}
+
+
+// Cadastro das campanhas e videos publicitarios
+
+model Pix_Campanha {
+  id              String   @id @default(uuid())
+  anuncianteId    String
+  titulo          String
+  descricao       String?
+
+  // Arquivo de video
+  videoUrl        String
+  videoHash       String?
+  duracaoSegundos Int
+  tamanhoBytes    Int?
+
+  // Periodo da campanha
+  dataInicio      DateTime
+  dataFim         DateTime
+
+  // Controle da campanha
+  ativa           Boolean  @default(true)
+  dataInclusao    DateTime @default(now())
+  atualizadoEm    DateTime @updatedAt
+
+  anunciante Pix_Anunciante     @relation(fields: [anuncianteId], references: [id])
+  Telas      Pix_CampanhaTela[]
+
+  @@index([anuncianteId])
+  @@index([ativa, dataInicio, dataFim])
+}
+
+
+// Vinculacao das campanhas com as telas
+// Permite valores diferentes por ponto de exibicao
+
+model Pix_CampanhaTela {
+  id              String   @id @default(uuid())
+  campanhaId      String
+  telaId          String
+
+  // Valor mensal contratado por tela
+  valorMensal     Decimal  @default(0) @db.Decimal(10, 2)
+
+  // Controle de reproducao
+  ordem           Int      @default(0)
+  ativa           Boolean  @default(true)
+  dataInclusao    DateTime @default(now())
+
+  campanha Pix_Campanha  @relation(fields: [campanhaId], references: [id])
+  tela     Pix_Tela      @relation(fields: [telaId], references: [id])
+  Exibicoes Pix_Exibicao[]
+
+  @@unique([campanhaId, telaId])
+  @@index([telaId, ativa])
+}
+
+
+// Historico de reproducao dos videos
+
+model Pix_Exibicao {
+  id                String   @id @default(uuid())
+  eventoId          String   @unique
+  campanhaTelaId    String
+  inicio            DateTime
+  fim               DateTime?
+  segundosExibidos  Int      @default(0)
+  concluida         Boolean  @default(false)
+  dataRecebimento   DateTime @default(now())
+
+  campanhaTela Pix_CampanhaTela @relation(fields: [campanhaTelaId], references: [id])
+
+  @@index([campanhaTelaId, inicio])
+}
+
+// ==================================================
+// FIM - MODULO PUBLICIDADE
+// ==================================================
