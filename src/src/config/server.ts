@@ -7261,6 +7261,96 @@ app.post('/setar-estoque/:id', async (req, res) => {
   }
 });
 
+// ==================================================
+// INICIO - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
+async function incluirEnergiaPagamentos<T extends { id: string }>(
+  maquinaId: string,
+  pagamentos: T[]
+) {
+  const energia = await prisma.pix_EnergiaSessao.groupBy({
+    by: ["pagamentoId"],
+    where: {
+      maquinaId,
+      pagamentoId: {
+        not: null
+      }
+    },
+    _sum: {
+      consumoKwh: true,
+      custoEnergia: true
+    },
+    _count: {
+      _all: true,
+      custoEnergia: true
+    }
+  });
+
+  const mapa = new Map(
+    energia.map(item => [item.pagamentoId, item])
+  );
+
+  let consumoTotalKwh = 0;
+  let custoTotalEnergia = 0;
+  let totalSessoes = 0;
+  let sessoesSemCusto = 0;
+
+  const pagamentosComEnergia = pagamentos.map(pagamento => {
+    const item = mapa.get(pagamento.id);
+
+    if (!item) {
+      return {
+        ...pagamento,
+        consumoKwh: null,
+        custoEnergia: null
+      };
+    }
+
+    const consumo = Number(item._sum.consumoKwh ?? 0);
+
+    const custoCompleto =
+      item._count.custoEnergia === item._count._all;
+
+    const custo = custoCompleto
+      ? Number(item._sum.custoEnergia ?? 0)
+      : null;
+
+    consumoTotalKwh += consumo;
+    custoTotalEnergia += Number(item._sum.custoEnergia ?? 0);
+    totalSessoes += item._count._all;
+
+    sessoesSemCusto +=
+      item._count._all - item._count.custoEnergia;
+
+    return {
+      ...pagamento,
+      consumoKwh: consumo,
+      custoEnergia: custo
+    };
+  });
+
+  return {
+    pagamentos: pagamentosComEnergia,
+
+    consumoTotalKwh: totalSessoes > 0
+      ? Number(consumoTotalKwh.toFixed(6))
+      : null,
+
+    custoTotalEnergia:
+      totalSessoes > 0 && sessoesSemCusto === 0
+        ? Number(custoTotalEnergia.toFixed(6))
+        : null,
+
+    totalSessoesEnergia: totalSessoes,
+    sessoesSemCusto
+  };
+}
+
+// ==================================================
+// FIM - MODULO ASPIRADORES E ENERGIA
+// ==================================================
+
 
 //RELATORIO DE PAGAMENTOS POR MÁQUINA
 app.get("/pagamentos/:maquinaId", verifyJWT, async (req: any, res) => {
@@ -7348,8 +7438,18 @@ app.get("/pagamentos/:maquinaId", verifyJWT, async (req: any, res) => {
       totalLiquido = totalSemEstorno - (taxaCartaoCredito + taxaCartaoDebito + taxaPix)
     }
 
-    return res.status(200).json({
-      "totalBruto": totalBruto,
+    // INICIO - MODULO ASPIRADORES E ENERGIA
+
+const dadosEnergia = await incluirEnergiaPagamentos(
+  req.params.maquinaId,
+  pagamentos
+);
+
+// FIM - MODULO ASPIRADORES E ENERGIA
+
+return res.status(200).json({
+  ...dadosEnergia,
+  "totalBruto": totalBruto,
       "totalLiquido": totalLiquido,
       "total": totalSemEstorno,
       "estornos": totalComEstorno,
@@ -7458,8 +7558,18 @@ app.get("/pagamentos-adm/:maquinaId", verifyJwtPessoa, async (req: any, res) => 
       totalLiquido = totalSemEstorno - (taxaCartaoCredito + taxaCartaoDebito + taxaPix)
     }
 
-    return res.status(200).json({
-      "totalBruto": totalBruto,
+    // INICIO - MODULO ASPIRADORES E ENERGIA
+
+const dadosEnergia = await incluirEnergiaPagamentos(
+  req.params.maquinaId,
+  pagamentos
+);
+
+// FIM - MODULO ASPIRADORES E ENERGIA
+
+return res.status(200).json({
+  ...dadosEnergia,
+  "totalBruto": totalBruto,
       "totalLiquido": totalLiquido,
       "total": totalSemEstorno,
       "estornos": totalComEstorno,
@@ -7618,8 +7728,18 @@ app.post("/pagamentos-periodo/:maquinaId", verifyJWT, async (req: any, res) => {
       totalLiquido = totalSemEstorno - (taxaCartaoCredito + taxaCartaoDebito + taxaPix)
     }
 
-    return res.status(200).json({
-      "totalBruto": totalBruto,
+    // INICIO - MODULO ASPIRADORES E ENERGIA
+
+const dadosEnergia = await incluirEnergiaPagamentos(
+  req.params.maquinaId,
+  pagamentos
+);
+
+// FIM - MODULO ASPIRADORES E ENERGIA
+
+return res.status(200).json({
+  ...dadosEnergia,
+  "totalBruto": totalBruto,
       "totalLiquido": totalLiquido,
       "total": totalSemEstorno,
       "estornos": totalComEstorno,
@@ -7776,8 +7896,18 @@ app.post("/pagamentos-periodo-adm/:maquinaId", verifyJwtPessoa, async (req: any,
       totalLiquido = totalSemEstorno - (taxaCartaoCredito + taxaCartaoDebito + taxaPix)
     }
 
-    return res.status(200).json({
-      "totalBruto": totalBruto,
+    // INICIO - MODULO ASPIRADORES E ENERGIA
+
+const dadosEnergia = await incluirEnergiaPagamentos(
+  req.params.maquinaId,
+  pagamentos
+);
+
+// FIM - MODULO ASPIRADORES E ENERGIA
+
+return res.status(200).json({
+  ...dadosEnergia,
+  "totalBruto": totalBruto,
       "totalLiquido": totalLiquido,
       "total": totalSemEstorno,
       "estornos": totalComEstorno,
