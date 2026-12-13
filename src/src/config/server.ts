@@ -7080,7 +7080,12 @@ if (maquina) {
         void tentarEnviarCreditoViaWs(maquina.id, { source: "ESPECIE_BONUS" });
       }
 
-      return res.status(200).json({ "pagamento registrado": "Pagamento registrado" });
+      // INICIO MODULO ENERGIA - IDENTIFICACAO PAGAMENTO ESPECIE
+return res.status(200).json({
+  "pagamento registrado": "Pagamento registrado",
+  pagamentoId: novoPagamento.id
+});
+// FIM MODULO ENERGIA - IDENTIFICACAO PAGAMENTO ESPECIE
 
     } else {
       console.log("error.. máquina não encontrada!");
