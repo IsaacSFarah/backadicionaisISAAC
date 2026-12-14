@@ -7461,7 +7461,7 @@ return res.status(200).json({
       "cash": totalEspecie,
       "estoque": estoque,
       "store_id": maquina.store_id,
-      "pagamentos": pagamentos,
+      
       "totalCash": valorCash,
       "totalPix": valorPix,
       "totalCartaoCredito": valorCartaoCredito,
@@ -7581,7 +7581,7 @@ return res.status(200).json({
       "cash": totalEspecie,
       "estoque": estoque,
       "store_id": maquina.store_id,
-      "pagamentos": pagamentos,
+      
       "totalCash": valorCash,
       "totalPix": valorPix,
       "totalCartaoCredito": valorCartaoCredito,
@@ -7750,7 +7750,7 @@ return res.status(200).json({
       "estornos": totalComEstorno,
       "cash": totalEspecie,
       "store_id": maquina?.store_id,
-      "pagamentos": pagamentos,
+      
       "totalCash": valorCash,
       "totalPix": valorPix,
       "totalCartaoCredito": valorCartaoCredito,
@@ -7918,7 +7918,7 @@ return res.status(200).json({
       "estornos": totalComEstorno,
       "cash": totalEspecie,
       "store_id": maquina?.store_id,
-      "pagamentos": pagamentos,
+      
       "totalCash": valorCash,
       "totalPix": valorPix,
       "totalCartaoCredito": valorCartaoCredito,
