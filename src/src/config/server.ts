@@ -8366,26 +8366,86 @@ app.delete('/delete-pagamento-cliente/:pagamentoId', verifyJWT, async (req, res)
   }
 });
 
-app.delete('/delete-pagamentos-adm/:maquinaId', verifyJwtPessoa, async (req, res) => {
-  const maquinaId = req.params.maquinaId;
 
-  try {
-    // Deletar todos os pagamentos com base no maquinaId
-    const updatePagamentos = await prisma.pix_Pagamento.updateMany({
-      where: {
-        maquinaId: maquinaId
-      },
-      data: {
-        removido: true
+app.delete(
+  "/delete-pagamentos-adm/:maquinaId",
+  verifyJwtAdmComPermissoes,
+  async (req: any, res) => {
+    const maquinaId = req.params.maquinaId;
+
+    try {
+      if (typeof maquinaId !== "string" || !maquinaId.trim()) {
+        return res.status(400).json({
+          error: "ID da máquina inválido."
+        });
       }
-    });
 
-    res.status(200).json({ message: `Todos os pagamentos para a máquina com ID ${maquinaId} foram removidos.` });
-  } catch (error) {
-    console.error('Erro ao deletar os pagamentos:', error);
-    res.status(500).json({ error: 'Erro ao deletar os pagamentos.' });
+      // Verifica a permissão do ADM secundário.
+      if (req.tipoAdministrador === "SECUNDARIO") {
+        const autorizado = await podeAcessarMaquina(
+          prisma,
+          req.userId,
+          maquinaId
+        );
+
+        if (!autorizado) {
+          return res.status(403).json({
+            error: "Acesso a esta máquina não autorizado."
+          });
+        }
+      }
+
+      // Verifica se a máquina existe.
+      const maquina = await prisma.pix_Maquina.findUnique({
+        where: {
+          id: maquinaId
+        },
+        select: {
+          id: true,
+          nome: true
+        }
+      });
+
+      if (!maquina) {
+        return res.status(404).json({
+          error: "Máquina não encontrada."
+        });
+      }
+
+      // Mantém os pagamentos no banco de dados.
+      const updatePagamentos = await prisma.pix_Pagamento.updateMany({
+        where: {
+          maquinaId: maquinaId,
+          removido: false
+        },
+        data: {
+          removido: true
+        }
+      });
+
+      console.log("========== EXCLUSÃO DE PAGAMENTOS ==========");
+      console.log("Administrador:", req.userId);
+      console.log("Tipo:", req.tipoAdministrador);
+      console.log("Máquina:", maquina.nome);
+      console.log("ID da máquina:", maquinaId);
+      console.log("Pagamentos removidos:", updatePagamentos.count);
+      console.log("============================================");
+
+      return res.status(200).json({
+        message: "Pagamentos removidos com sucesso.",
+        quantidade: updatePagamentos.count
+      });
+
+    } catch (error) {
+      console.error("Erro ao deletar os pagamentos:", error);
+
+      return res.status(500).json({
+        error: "Erro ao deletar os pagamentos."
+      });
+    }
   }
-});
+);
+
 
 //RELATÓRIOS
 app.post("/relatorio-01-cash", verifyJWT, async (req, res) => {
