@@ -102,6 +102,12 @@ model Pix_Pagamento {
   removido          Boolean?     @default(false)
   status            String?
   valorBonus        Int?         @default(0)
+
+  // ===== CONTROLE WEBSOCKET =====
+  enviadoViaWs      Boolean      @default(false)
+  wsRequestId       String?      @unique
+  // ===== FIM CONTROLE WEBSOCKET =====
+
   cliente           Pix_Cliente? @relation(fields: [clienteId], references: [id])
   maquina           Pix_Maquina  @relation(fields: [maquinaId], references: [id])
 }
