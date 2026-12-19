@@ -331,6 +331,7 @@ const espWsPendentes = new Map<string, {
   expiresAt: number;
 }>();
 const espWsPendenciaPorMaquina = new Map<string, string>();
+const espWsEnviosEmAndamento = new Set<string>();
 const ESP_HEARTBEAT_WRITE_MS = 30000;
 const ESP_WS_ACK_TIMEOUT_MS = 36000;
 const DASHBOARD_CACHE_TTL_MS = 30000;
@@ -384,11 +385,20 @@ function parseWsNumber(value: unknown) {
 }
 
 function removerPendenciaWs(requestId?: string | null) {
+
   if (!requestId) return;
+
   const pendencia = espWsPendentes.get(requestId);
+
   if (pendencia) {
-    espWsPendenciaPorMaquina.delete(pendencia.machineId);
+
+    if (
+      espWsPendenciaPorMaquina.get(pendencia.machineId) === requestId
+    ) {
+      espWsPendenciaPorMaquina.delete(pendencia.machineId);
+    }
   }
+
   espWsPendentes.delete(requestId);
 }
 
@@ -551,6 +561,34 @@ async function tentarEnviarCreditoViaWs(machineId: string, options?: {
   pagamentoId?: string;
   source?: string;
 }) {
+
+  if (espWsEnviosEmAndamento.has(machineId)) {
+    return {
+      enviado: false,
+      motivo: "ENVIO_EM_ANDAMENTO" as const
+    };
+  }
+
+  espWsEnviosEmAndamento.add(machineId);
+
+  try {
+    return await tentarEnviarCreditoViaWsInterno(machineId, options);
+  } catch (err) {
+    console.error("Erro no envio WS:", err);
+
+    return {
+      enviado: false,
+      motivo: "ERRO_ENVIO_WS" as const
+    };
+  } finally {
+    espWsEnviosEmAndamento.delete(machineId);
+  }
+}
+
+async function tentarEnviarCreditoViaWsInterno(machineId: string, options?: {
+  pagamentoId?: string;
+  source?: string;
+}) {
   const conexao = espSockets.get(machineId);
   if (!conexao || conexao.socket.readyState !== WebSocket.OPEN || !conexao.supportsPush) {
     return { enviado: false, motivo: "ESP_OFFLINE_OU_SEM_PUSH" as const };
@@ -575,6 +613,7 @@ async function tentarEnviarCreditoViaWs(machineId: string, options?: {
     valorDoPix: true,
     valorDoPulso: true,
     metodoPagamento: true,
+    ultimoPagamentoRecebido: true,
     bonusAtivo: true,
     bonusMetodos: true,
     bonusRegras: true,
@@ -606,6 +645,111 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
   }
 
   const requestId = randomUUID();
+
+let pagamentoIdVinculado: string | undefined;
+
+const precisaVincularPagamento =
+  !!options?.pagamentoId ||
+  !["REMOTO", "LINK", "ESPECIE"].includes(
+    calculo.metodoPagamento
+  );
+
+if (precisaVincularPagamento) {
+
+  if (!maquina.ultimoPagamentoRecebido) {
+    return {
+      enviado: false,
+      motivo: "PAGAMENTO_NAO_VINCULADO" as const
+    };
+  }
+
+  const pagamentos = await prisma.pix_Pagamento.findMany({
+    where: {
+      ...(options?.pagamentoId
+        ? { id: options.pagamentoId }
+        : {}),
+      maquinaId: machineId,
+      valor: calculo.valorPixAtualStr,
+      data: maquina.ultimoPagamentoRecebido,
+      status: "PENDENTE",
+      estornado: false,
+      enviadoViaWs: false,
+      wsRequestId: null
+    },
+    take: 2
+  });
+
+  if (pagamentos.length !== 1) {
+    return {
+      enviado: false,
+      motivo: "PAGAMENTO_NAO_VINCULADO" as const
+    };
+  }
+
+  pagamentoIdVinculado = pagamentos[0].id;
+}
+
+if (
+  espSockets.get(machineId)?.socket !== conexao.socket ||
+  conexao.socket.readyState !== WebSocket.OPEN
+) {
+  return {
+    enviado: false,
+    motivo: "ESP_OFFLINE_OU_SEM_PUSH" as const
+  };
+}
+
+// Reserva o credito antes de enviar para a controladora.
+const reservouCredito = await prisma.$transaction(async (tx) => {
+
+  const resultado = await tx.pix_Maquina.updateMany({
+    where: {
+      id: machineId,
+      valorDoPix: calculo.valorPixAtualStr,
+      metodoPagamento: maquina.metodoPagamento,
+      ultimoPagamentoRecebido: maquina.ultimoPagamentoRecebido
+    },
+    data: {
+      valorDoPix: "0"
+    }
+  });
+
+  if (resultado.count !== 1) {
+    return false;
+  }
+
+  if (pagamentoIdVinculado) {
+
+    const pagamentoReservado = await tx.pix_Pagamento.updateMany({
+      where: {
+        id: pagamentoIdVinculado,
+        maquinaId: machineId,
+        status: "PENDENTE",
+        estornado: false,
+        enviadoViaWs: false,
+        wsRequestId: null
+      },
+      data: {
+        enviadoViaWs: true,
+        wsRequestId: requestId,
+        valorBonus: calculo.bonus
+      }
+    });
+
+    if (pagamentoReservado.count !== 1) {
+      throw new Error("Pagamento indisponivel para envio WS");
+    }
+  }
+
+  return true;
+});
+
+if (!reservouCredito) {
+  return {
+    enviado: false,
+    motivo: "CREDITO_INDISPONIVEL" as const
+  };
+}
   const mensagem = {
     type: "pulse",
     machineId,
@@ -624,7 +768,7 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
   espWsPendentes.set(requestId, {
     requestId,
     machineId,
-    pagamentoId: options?.pagamentoId,
+    pagamentoId: pagamentoIdVinculado,
     valorBonus: calculo.bonus,
     valorDoPix: calculo.valorPixAtualStr,
     pulsos: calculo.pulsosFormatados,
@@ -670,164 +814,290 @@ if (bloqueio.bloqueado || maquina.bloqueadaMensalidade === true) {
 }
 
 
-async function confirmarPendenciaWs(requestId: string, machineId: string, nivelDeSinal?: number | null) {
-  const pendencia = espWsPendentes.get(requestId);
-  if (!pendencia) return false;
-  if (pendencia.machineId !== machineId) return false;
-
-  removerPendenciaWs(requestId);
-  await registrarHeartbeatEsp(machineId, nivelDeSinal);
-
-  await prisma.pix_Maquina.updateMany({
-    where: {
-      id: machineId,
-      valorDoPix: pendencia.valorDoPix,
-    },
-    data: {
-      valorDoPix: "0",
-      ultimaRequisicao: new Date(),
-      ...(nivelDeSinal !== null && nivelDeSinal !== undefined && !Number.isNaN(nivelDeSinal)
-        ? { nivelDeSinal }
-        : {}),
-    },
-  }).catch((err) => {
-    console.error("Erro ao limpar crédito após ACK WS:", err);
-  });
-
-  if (pendencia.pagamentoId) {
+async function confirmarPendenciaWs(
+  requestId: string,
+  machineId: string,
+  nivelDeSinal?: number | null
+) {
   try {
-    const resultadoConfirmacao = await prisma.pix_Pagamento.updateMany({
+
+    const pendencia = espWsPendentes.get(requestId);
+
+    if (pendencia && pendencia.machineId !== machineId) {
+      return false;
+    }
+
+    // Busca o pagamento diretamente no banco.
+    const pagamento = await prisma.pix_Pagamento.findUnique({
       where: {
-        id: pendencia.pagamentoId,
-        maquinaId: machineId,        
-        estornado: false,
-        status: "PENDENTE",
-        ...(pendencia.valorBonus > 0 ? { valorBonus: pendencia.valorBonus } : {}),
+        wsRequestId: requestId
       },
-      data: {
-        status: "CONFIRMADO",
-      },
+      include: {
+        maquina: true
+      }
     });
 
-    if (resultadoConfirmacao.count > 0) {
-      const pagamentoConfirmado = await prisma.pix_Pagamento.findUnique({
+    if (pagamento) {
+
+      // Valida a origem do ACK.
+      if (
+        pagamento.maquinaId !== machineId ||
+        pagamento.estornado ||
+        !pagamento.enviadoViaWs
+      ) {
+        return false;
+      }
+
+      // ACK repetido de pagamento ja confirmado.
+      if (pagamento.status === "CONFIRMADO") {
+        removerPendenciaWs(requestId);
+        return true;
+      }
+
+      if (pagamento.status !== "PENDENTE") {
+        return false;
+      }
+
+      const resultado = await prisma.pix_Pagamento.updateMany({
         where: {
-          id: pendencia.pagamentoId,
+          id: pagamento.id,
+          maquinaId: machineId,
+          wsRequestId: requestId,
+          enviadoViaWs: true,
+          estornado: false,
+          status: "PENDENTE"
         },
-        include: {
-          maquina: true,
-        },
+        data: {
+          status: "CONFIRMADO"
+        }
       });
 
+      if (resultado.count === 0) {
+
+        const atualizado = await prisma.pix_Pagamento.findUnique({
+          where: { id: pagamento.id }
+        });
+
+        if (
+          !atualizado ||
+          atualizado.estornado ||
+          atualizado.status !== "CONFIRMADO"
+        ) {
+          return false;
+        }
+
+      } else {
+
+        if (pagamento.clienteId) {
+
+          const valorFormatado = Number(pagamento.valor)
+            .toFixed(2)
+            .replace(".", ",");
+
+          const tipoPagamento =
+            pagamento.tipo === "credit_card"
+              ? "CRÉDITO"
+              : pagamento.tipo === "debit_card"
+                ? "DÉBITO"
+                : pagamento.tipo === "bank_transfer"
+                  ? "PIX"
+                  : pagamento.tipo || "PAGAMENTO";
+
+          void enviarPushCliente(
+            String(pagamento.clienteId),
+            "Pagamento recebido 💰",
+            `${pagamento.maquina.nome} recebeu R$ ${valorFormatado} via ${tipoPagamento}`,
+            "PAGAMENTO"
+          ).catch(err => {
+            console.error("Erro na notificacao:", err);
+          });
+        }
+      }
+
+    } else {
+
+      // Preserva credito remoto, link e bonus.
       if (
-        pagamentoConfirmado &&
-        pagamentoConfirmado.clienteId
+        !pendencia ||
+        pendencia.pagamentoId ||
+        pendencia.expiresAt <= Date.now()
       ) {
-        const valorFormatado = Number(
-          pagamentoConfirmado.valor
-        )
-          .toFixed(2)
-          .replace(".", ",");
-
-        const tipoPagamento =
-          pagamentoConfirmado.tipo === "credit_card"
-            ? "CRÉDITO"
-            : pagamentoConfirmado.tipo === "debit_card"
-              ? "DÉBITO"
-              : pagamentoConfirmado.tipo === "bank_transfer"
-                ? "PIX"
-                : pagamentoConfirmado.tipo || "PAGAMENTO";
-
-        await enviarPushCliente(
-  String(pagamentoConfirmado.clienteId),
-  "Pagamento recebido 💰",
-  `${pagamentoConfirmado.maquina.nome || "Máquina"} recebeu R$ ${valorFormatado} via ${tipoPagamento}`,
-  "PAGAMENTO"
-);
+        return false;
       }
     }
-  } catch (err) {
-    console.error(
-      "Erro ao confirmar pagamento após ACK WS:",
-      err
-    );
-  }
-}
 
-  console.log(`
+    removerPendenciaWs(requestId);
+
+    void registrarHeartbeatEsp(
+      machineId,
+      nivelDeSinal
+    ).catch(err => {
+      console.error("Erro no heartbeat:", err);
+    });
+
+    console.log(`
 ✅ ACK RECEBIDO VIA WS
 🏪 Máquina: ${machineId}
 🧾 RequestId: ${requestId}
-🧮 Pulsos: ${pendencia.pulsos}
-🔗 Origem: ${pendencia.source}
 `);
 
-  return true;
+    return true;
+
+  } catch (err) {
+
+    console.error("Erro ao confirmar ACK WS:", err);
+
+    return false;
+  }
 }
 
 async function processarPagamentosPendentes() {
+
   if (processandoPagamentosPendentes) return;
+
   processandoPagamentosPendentes = true;
+
   try {
-    const limite = new Date(Date.now() - PAGAMENTO_PENDENTE_TIMEOUT_SEGUNDOS * 1000);
+
+    const limite = new Date(
+      Date.now() - PAGAMENTO_PENDENTE_TIMEOUT_SEGUNDOS * 1000
+    );
+
     const pendentes = await prisma.pix_Pagamento.findMany({
       where: {
         status: "PENDENTE",
         estornado: false,
+
+        // PAGAMENTOS WS NAO SOFREM ESTORNO AUTOMATICO
+        enviadoViaWs: false,
+
         data: { lt: limite },
         mercadoPagoId: { not: null },
         NOT: { mercadoPagoId: "CASH" },
-        OR: [{ operadora: null }, { operadora: { not: "Stone" } }],
+        OR: [
+          { operadora: null },
+          { operadora: { not: "Stone" } }
+        ]
       },
       take: 200,
-      orderBy: { data: "asc" },
+      orderBy: { data: "asc" }
     });
 
     for (const pagamento of pendentes) {
-      const paymentId = pagamento.mercadoPagoId ? String(pagamento.mercadoPagoId) : "";
-      if (!paymentId) continue;
-      const clienteId = pagamento.clienteId ? String(pagamento.clienteId) : "";
-      if (!clienteId) continue;
+
+      const paymentId = String(pagamento.mercadoPagoId || "");
+      const clienteId = String(pagamento.clienteId || "");
+
+      if (!paymentId || !clienteId) continue;
 
       const cliente = await prisma.pix_Cliente.findUnique({
         where: { id: clienteId },
-        select: { mercadoPagoToken: true },
+        select: { mercadoPagoToken: true }
       });
-      const tokenCliente = cliente?.mercadoPagoToken ? String(cliente.mercadoPagoToken) : "";
+
+      const tokenCliente = String(cliente?.mercadoPagoToken || "");
+
       if (!tokenCliente) continue;
 
-      const jaEstornado = await prisma.pix_Pagamento.findFirst({
-        where: { id: pagamento.id, estornado: true },
-        select: { id: true },
+      // Reserva o estorno antes de chamar o Mercado Pago.
+      const reservado = await prisma.$transaction(async (tx) => {
+
+        const maquinas = await tx.$queryRaw<Array<{
+          valorDoPix: string;
+          ultimoPagamentoRecebido: Date | null;
+        }>>`
+          SELECT "valorDoPix", "ultimoPagamentoRecebido"
+          FROM "Pix_Maquina"
+          WHERE "id" = ${pagamento.maquinaId}
+          FOR UPDATE
+        `;
+
+        const maquina = maquinas[0];
+
+        if (!maquina) return false;
+
+        // Nao apaga credito de outro pagamento do mesmo valor.
+        if (
+          maquina.valorDoPix === pagamento.valor &&
+          maquina.ultimoPagamentoRecebido?.getTime() !==
+            pagamento.data.getTime()
+        ) {
+          console.warn(
+            "Estorno aguardando verificacao de credito:",
+            pagamento.id
+          );
+
+          return false;
+        }
+
+        const reserva = await tx.pix_Pagamento.updateMany({
+          where: {
+            id: pagamento.id,
+            status: "PENDENTE",
+            estornado: false,
+            enviadoViaWs: false
+          },
+          data: {
+            status: "ESTORNANDO"
+          }
+        });
+
+        if (reserva.count !== 1) return false;
+
+        await tx.pix_Maquina.updateMany({
+          where: {
+            id: pagamento.maquinaId,
+            valorDoPix: pagamento.valor,
+            ultimoPagamentoRecebido: pagamento.data
+          },
+          data: {
+            valorDoPix: "0"
+          }
+        });
+
+        return true;
       });
-      if (jaEstornado) continue;
 
-      const estorno = await estornarMP(paymentId, tokenCliente, "controladora offline");
-      if (!estorno) continue;
+      if (!reservado) continue;
 
-      await prisma.pix_Pagamento.update({
-        where: { id: pagamento.id },
+      const estorno = await estornarMP(
+        paymentId,
+        tokenCliente,
+        "controladora offline"
+      );
+
+      if (!estorno) {
+        console.error(
+          "Estorno precisa de verificacao:",
+          paymentId
+        );
+
+        continue;
+      }
+
+      await prisma.pix_Pagamento.updateMany({
+        where: {
+          id: pagamento.id,
+          status: "ESTORNANDO",
+          enviadoViaWs: false
+        },
         data: {
           estornado: true,
           motivoEstorno: "controladora offline",
-          status: "ESTORNADO",
-        },
+          status: "ESTORNADO"
+        }
       });
 
-      await prisma.pix_Maquina.updateMany({
-        where: {
-          id: pagamento.maquinaId,
-          valorDoPix: pagamento.valor,
-        },
-        data: {
-          valorDoPix: "0",
-        },
-      });
     }
+
   } catch (err) {
+
     console.error("Erro ao processar pagamentos pendentes:", err);
+
   } finally {
+
     processandoPagamentosPendentes = false;
+
   }
 }
 
@@ -1355,6 +1625,16 @@ function gerarNumeroAleatorio(): string {
  * @returns Dados da resposta do estorno ou undefined em caso de erro
  */
 async function estornar(id: string): Promise<any> {
+  if (await pagamentoProtegidoViaWs(String(id))) {
+
+  console.warn(
+    "Estorno automatico bloqueado: pagamento enviado via WS",
+    id
+  );
+
+  return undefined;
+}
+  
   const url = `https://api.mercadopago.com/v1/payments/${id}/refunds`;
 
   try {
@@ -1418,7 +1698,34 @@ function gerarChaveIdempotente(tamanho = 32): string {
  * @param tamanhoChave Tamanho da chave idempotente
  * @returns Dados da resposta do estorno ou undefined em caso de erro
  */
+
+async function pagamentoProtegidoViaWs(
+  id: string
+): Promise<boolean> {
+
+  const pagamento = await prisma.pix_Pagamento.findFirst({
+    where: {
+      mercadoPagoId: String(id),
+      enviadoViaWs: true
+    },
+    select: { id: true }
+  });
+
+  return pagamento !== null;
+}
+
 async function estornarMP(id: string, token: string, motivoEstorno: string, tamanhoChave = 32): Promise<any> {
+
+  if (await pagamentoProtegidoViaWs(String(id))) {
+
+  console.warn(
+    "Estorno automatico bloqueado: pagamento enviado via WS",
+    id
+  );
+
+  throw new Error("PAGAMENTO_PROTEGIDO_WS");
+}
+  
   const url = `https://api.mercadopago.com/v1/payments/${id}/refunds`;
   const MAX_TENTATIVAS = 20;
 
@@ -5157,6 +5464,26 @@ app.post("/rota-recebimento-mercado-pago-dinamica/:id", async (req: any, res: an
       return res.status(200).end();
     }
 
+    const pagamentoJaRegistrado =
+  await prisma.pix_Pagamento.findFirst({
+    where: {
+      mercadoPagoId: paymentId
+    },
+    select: { id: true }
+  });
+
+if (pagamentoJaRegistrado) {
+
+  console.log(
+    "Pagamento ja registrado. Webhook duplicado ignorado:",
+    paymentId
+  );
+
+  processandoWebhooks.delete(paymentId);
+
+  return res.status(200).end();
+}
+
     // ================================
 // BLOQUEIO INDIVIDUAL POR MENSALIDADE
 // ================================
@@ -5350,30 +5677,41 @@ if (maquina.bloqueadaMensalidade === true) {
     // 11. SALVAR PAGAMENTO
     // ================================
     let metodoPagamento = "PIX";
-    if (tipoPagamento === "credit_card") metodoPagamento = "CREDITO";
-    else if (tipoPagamento === "debit_card") metodoPagamento = "DEBITO";
 
-    await prisma.pix_Maquina.update({
-      where: { id: maquina.id },
-      data: {
-        valorDoPix: valor.toString(),
-        metodoPagamento: metodoPagamento,
-        ultimoPagamentoRecebido: new Date()
-      }
-    });
-    const novoPagamento = await prisma.pix_Pagamento.create({
-      data: {
-        maquinaId: maquina.id,
-        valor: valor.toString(),
-        mercadoPagoId: paymentId,
-        tipo: tipoPagamento,
-        taxas: taxa,
-        clienteId: cliente.id,
-        estornado: false,
-        status: "PENDENTE"
-      }
-    });
+if (tipoPagamento === "credit_card")
+  metodoPagamento = "CREDITO";
+else if (tipoPagamento === "debit_card")
+  metodoPagamento = "DEBITO";
 
+const agora = new Date();
+
+const novoPagamento = await prisma.$transaction(async (tx) => {
+
+  await tx.pix_Maquina.update({
+    where: { id: maquina.id },
+    data: {
+      valorDoPix: valor.toString(),
+      metodoPagamento: metodoPagamento,
+      ultimoPagamentoRecebido: agora
+    }
+  });
+
+  return await tx.pix_Pagamento.create({
+    data: {
+      maquinaId: maquina.id,
+      valor: valor.toString(),
+      mercadoPagoId: paymentId,
+      tipo: tipoPagamento,
+      taxas: taxa,
+      clienteId: cliente.id,
+      estornado: false,
+      status: "PENDENTE",
+      enviadoViaWs: false,
+      data: agora
+    }
+  });
+
+});
     void tentarEnviarCreditoViaWs(maquina.id, {
       pagamentoId: novoPagamento.id,
       source: "WEBHOOK_MP_PRINCIPAL",
